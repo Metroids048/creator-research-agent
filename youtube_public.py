@@ -10,6 +10,8 @@ import json
 import re
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
+from xml.etree import ElementTree
+from zoneinfo import ZoneInfo
 
 from bilibili_public import BEIJING, csv_write
 from posting_series import CAREER_FILE, SERIES_FILE, week_counts
@@ -47,36 +49,108 @@ def values(node, key):
             yield from values(value, key)
 
 
+def shorts_shelf(url, channel_id):
+    shelf = {"url": url, "ids": [], "missing_dates": [], "complete": False}
+    try:
+        html = fetch(url).decode("utf-8", "replace")
+        data = initial(html)
+        metadata = data.get("metadata", {}).get("channelMetadataRenderer", {})
+        if metadata.get("externalId") != channel_id:
+            raise ValueError("Shorts 频道与已核目标不一致。")
+        contents = data.get("contents")
+        ids = dict.fromkeys(
+            payload.get("videoId") for renderer in ("shortsLockupViewModel", "reelItemRenderer")
+            for item in values(contents, renderer) for payload in values(item, "reelWatchEndpoint")
+            if isinstance(payload, dict) and VIDEO_ID.fullmatch(str(payload.get("videoId") or ""))
+        )
+        if not ids:
+            raise ValueError("频道 Shorts 页未呈现可核作品 ID。")
+        shelf.update(ids=list(ids), missing_dates=list(ids),
+                     continuation_shown=any(values(contents, "continuationItemRenderer")))
+    except (OSError, ValueError) as exc:
+        shelf.update(error=str(exc), http_status=getattr(exc, "code", None))
+    return shelf
+
+
+class WatchPageUnavailable(ValueError):
+    def __init__(self, status):
+        self.playability_status = status
+        super().__init__(f"原作播放页未提供足够的公开资料（{status}）。")
+
+
+def shorts_details(video_id, channel_id):
+    url = f"{YOUTUBE}/shorts/{video_id}"
+    player = initial(fetch(url).decode("utf-8", "replace"), "ytInitialPlayerResponse")
+    identity = player.get("videoDetails") or {}
+    status = (player.get("playabilityStatus") or {}).get("status") or "not_reported"
+    if (identity.get("videoId") not in (None, "", video_id)
+            or identity.get("channelId") not in (None, "", channel_id)):
+        raise ValueError("Shorts 原作页与目标账号或视频 ID 不符。")
+    metadata = (player.get("microformat") or {}).get("playerMicroformatRenderer") or {}
+    if identity.get("videoId") != video_id or identity.get("channelId") != channel_id or not metadata.get("publishDate"):
+        raise WatchPageUnavailable(status)
+    published = datetime.fromisoformat(metadata["publishDate"])
+    if published.utcoffset() is None:
+        raise ValueError("Shorts 原作发布日期未提供时区。")
+    return {"id": video_id, "url": url, "published_at": published.isoformat(), "playability_status": status}
+
+
+def short_coverage_text(shelf):
+    total = len(shelf["ids"])
+    missing = len(shelf["missing_dates"])
+    summary = f"另核到 {total} 个短片 ID。"
+    if "in_window_count" in shelf:
+        summary += f"已核发布日期 {total - missing} 个，研究窗口内已核短片 {shelf['in_window_count']} 条。"
+    if missing:
+        summary += f"{missing} 个发布日期未核，暂未计入研究窗口。"
+    summary += "短片单列于长片统计和比较之外。"
+    if shelf.get("continuation_shown"):
+        summary += "频道目录还有续页。"
+    return summary
+
+
 def watch_details(post, channel_id):
     html = fetch(post["url"]).decode("utf-8", "replace")
     data = initial(html)
+    player = initial(html, "ytInitialPlayerResponse")
+    player_details = player.get("videoDetails") or {}
+    status = (player.get("playabilityStatus") or {}).get("status") or "not_reported"
     owner = next(values(data.get("contents"), "videoOwnerRenderer"), {})
-    actual = owner.get("navigationEndpoint", {}).get("browseEndpoint", {}).get("browseId")
-    if actual != channel_id or data.get("currentVideoEndpoint", {}).get("watchEndpoint", {}).get("videoId") != post["post_id"]:
+    owners = {owner.get("navigationEndpoint", {}).get("browseEndpoint", {}).get("browseId"),
+              player_details.get("channelId")} - {None, ""}
+    ids = {data.get("currentVideoEndpoint", {}).get("watchEndpoint", {}).get("videoId"),
+           player_details.get("videoId")} - {None, ""}
+    if owners - {channel_id} or ids - {post["post_id"]}:
         raise ValueError("原作页与目标账号或视频 ID 不符。")
+    if not owners or not ids:
+        raise WatchPageUnavailable(status)
     main = next(values(data.get("contents"), "videoSecondaryInfoRenderer"), {})
-    description = main.get("attributedDescription", {}).get("content", "")
+    description = main.get("attributedDescription", {}).get("content") or player_details.get("shortDescription")
+    if not description:
+        raise WatchPageUnavailable(status)
     paragraphs = re.split(r"\n\s*\n", description)
     short = "\n\n".join(paragraphs[:6])[:2400]
     chapters = [line.strip() for line in description.splitlines()
                 if re.match(r"^\s*(?:\d{1,2}:)?\d{1,2}:\d{2}\s+\S", line)]
-    return {"description": short, "chapters": "\n".join(chapters[:20]),
+    return {"description": short, "chapters": "\n".join(chapters[:20]), "playability_status": status,
             "text_coverage": "作者公开视频简介及其中的章节标注，未核全片画面或逐字稿" if chapters else
                              "作者公开视频简介，未核全片画面或逐字稿"}
 
 
-def verified_jobs(items, operation):
+def verified_jobs(items, operation, *, keep_error=False):
     def run(item):
         try:
             return operation(item), None
         except (OSError, ValueError) as exc:
-            return None, str(exc)
+            return None, exc if keep_error else str(exc)
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         return list(pool.map(run, items))
 
 
 def topic_comparison(posts):
+    if not posts:
+        return {}
     top = max(posts, key=lambda row: row["views"])
 
     def phrases(title):
@@ -102,6 +176,18 @@ def topic_comparison(posts):
     return {"post_ids": [top["post_id"], peer_id], "shared_terms": shared,
             "context_post_ids": [entry[-2] for entry in remaining[:1]],
             "basis": "同频道的原标题有连续共词，结合各自公开简介判断是否为同题续篇。"}
+
+
+def research_scope(posts, end, question):
+    question = question or ""
+    match = re.search(r"(?:最近|近|过去)\s*(\d{1,3})\s*天", question)
+    days = int(match[1]) if match else None
+    if days is None and re.search(r"(?:最近|近|过去)\s*(?:三十\s*天|一个月)", question):
+        days = 30
+    if not days:
+        return date.fromisoformat(posts[0]["published_at"][:10]), posts
+    start = end - timedelta(days=days - 1)
+    return start, [row for row in posts if start <= date.fromisoformat(row["published_at"][:10]) <= end]
 
 
 def caption_mirror(post):
@@ -144,7 +230,48 @@ def caption_mirror(post):
     return {}
 
 
-def project_sources(details, homepage, channel_root, channel_id):
+def site_transcripts(root, posts):
+    from bs4 import BeautifulSoup
+
+    candidates = {row["post_id"]: row for row in posts}
+    if not candidates:
+        return {}
+    try:
+        feed = ElementTree.fromstring(fetch(root + "/blog?format=rss", 2_000_000))
+    except (OSError, ValueError, ElementTree.ParseError):
+        return {}
+    links = {}
+    for item in feed.findall("./channel/item")[:8]:
+        url = item.findtext("link") or ""
+        parts = urlsplit(url)
+        if (parts.scheme == "https" and parts.netloc == urlsplit(root).netloc and not parts.query
+                and not parts.fragment and re.fullmatch(r"/blog/[\w/-]+", parts.path)):
+            links[url] = None
+    transcripts = {}
+    for url, (page, _) in zip(links, verified_jobs(links, fetch)):
+        if not page:
+            continue
+        articles = BeautifulSoup(page, "html.parser").find_all("article")
+        if len(articles) != 1:
+            continue
+        article = articles[0]
+        embeds = set(re.findall(r'https://(?:www\.)?youtube(?:-nocookie)?\.com/embed/([\w-]{11})\b',
+                               unescape(str(article))))
+        paragraphs = [" ".join(p.stripped_strings) for p in article.select("p")]
+        marker = next((i for i, p in enumerate(paragraphs) if "transcript of the video embedded above" in p.lower()), None)
+        if len(embeds) != 1 or marker is None:
+            continue
+        video_id = next(iter(embeds))
+        body = [p for p in paragraphs[marker + 1:] if len(p) >= 90]
+        if video_id not in candidates or len(body) < 4:
+            continue
+        sample = [body[len(body) * i // 7][:500] for i in range(7)] if len(body) >= 7 else body
+        transcripts[video_id] = {"caption_source": url, "caption_text": "\n\n".join(sample),
+                                 "text_coverage": "作者官网逐字稿的分段摘录，已核内嵌原作 ID，未核画面和秒点。"}
+    return transcripts
+
+
+def project_sources(details, homepage, channel_root, channel_id, *, transcript_posts=()):
     """Accept an explicit project URL from an owner-verified description, plus its own site root."""
     materials = []
     projects = defaultdict(lambda: defaultdict(list))
@@ -165,7 +292,8 @@ def project_sources(details, homepage, channel_root, channel_id):
                 roots.setdefault(host, set()).add(row["post_id"])
             elif re.fullmatch(r"/[\w-]+(?:/[\w-]+)?/?", parts.path):
                 projects[host][normalized].append((row, url))
-    for host, urls in projects.items():
+    for host in dict.fromkeys((*projects, *roots)):
+        urls = projects[host]
         # The author names the same site on two originals before project paths are admitted.
         source_works = {row["post_id"] for rows in urls.values() for row, _ in rows} | roots.get(host, set())
         if len(source_works) < 2:
@@ -189,6 +317,10 @@ def project_sources(details, homepage, channel_root, channel_id):
             if not any(owner == channel_id for owner, _ in verified_jobs(aliases[:5], backlink_owner)):
                 continue
         materials.append(f"- 已核账号资源 其他渠道｜[目标主页]({homepage}) · [作者官网]({root})（官网链接回该频道）。")
+        transcripts = site_transcripts(root, transcript_posts) if transcript_posts else {}
+        for row in transcript_posts:
+            if row["post_id"] in transcripts and not row.get("caption_source"):
+                row.update(transcripts[row["post_id"]])
         for url, works in sorted(urls.items()):
             path = urlsplit(url).path
             title = re.search(r'<h[1-4][^>]*>\s*<a href="' + re.escape(path) + r'">([^<>]+)</a>', data)
@@ -297,6 +429,7 @@ def collect(intake, output):
     if type(fetched) is not int or fetched <= 0:
         raise ValueError("公开作品快照缺少取数时间。")
     snapshot = datetime.fromtimestamp(fetched / 1000, BEIJING)
+    shorts = shorts_shelf(f"{YOUTUBE}{path}/shorts", account)
     posts = []
     for video_id, title, published, views, duration in raw.get("vids", []):
         if (not VIDEO_ID.fullmatch(video_id) or not isinstance(title, str) or not title.strip()
@@ -315,22 +448,58 @@ def collect(intake, output):
     start, end = date.fromisoformat(posts[0]["published_at"][:10]), snapshot.date()
     output.mkdir(parents=True, exist_ok=True)
     save(output / "GraphStats作品快照.json", raw)
-    pair = topic_comparison(posts)
+    scope_start, scoped_posts = research_scope(posts, end, intake.get("question"))
+    scope_end = end
+    local_zone = BEIJING
+    if requested := intake.get("requested_window"):
+        local_zone = ZoneInfo(intake["requested_timezone"])
+        scoped_posts = [row for row in posts if requested[0] <= datetime.fromisoformat(row["published_at"])
+                        .astimezone(local_zone).date().isoformat() <= requested[1]]
+        if intake["requested_timezone"] == "Asia/Shanghai":
+            scope_start, scope_end = map(date.fromisoformat, requested)
+    shorts_window = requested or (scope_start.isoformat(), scope_end.isoformat())
+    short_ids = shorts["ids"][:30]
+    short_results = verified_jobs(short_ids, lambda video_id: shorts_details(video_id, account), keep_error=True)
+    short_receipts = [
+        detail or {"id": video_id, "url": f"{YOUTUBE}/shorts/{video_id}", "error": str(error),
+                   "http_status": getattr(error, "code", None),
+                   "playability_status": getattr(error, "playability_status", None)}
+        for video_id, (detail, error) in zip(short_ids, short_results)
+    ]
+    dated_shorts = {row["id"]: datetime.fromisoformat(row["published_at"]).astimezone(local_zone).date().isoformat()
+                    for row in short_receipts if "published_at" in row}
+    in_window_shorts = [video_id for video_id, day in dated_shorts.items() if shorts_window[0] <= day <= shorts_window[1]]
+    shorts.update(details=short_receipts, missing_dates=[video_id for video_id in shorts["ids"] if video_id not in dated_shorts],
+                  in_window_ids=in_window_shorts, in_window_count=len(in_window_shorts),
+                  window=list(shorts_window), timezone=intake["requested_timezone"] if requested else "Asia/Shanghai")
+    pair = topic_comparison(scoped_posts)
+    recent_focus = (sorted(scoped_posts, key=lambda row: (row["views"], row["published_at"]), reverse=True)[:4]
+                    if scoped_posts is not posts else [])
     peaks = sorted(posts, key=lambda row: row["views"], reverse=True)
-    selected = dict.fromkeys([*pair.get("post_ids", []), *pair.get("context_post_ids", []),
+    work = urlsplit(intake.get("requested_work") or "")
+    work_id = parse_qs(work.query).get("v", [work.path.rsplit("/", 1)[-1]])[0]
+    selected = dict.fromkeys([work_id, *pair.get("post_ids", []), *pair.get("context_post_ids", []),
+                              *[row["post_id"] for row in recent_focus],
                               *[row["post_id"] for row in peaks[:4]],
                               max(posts[:min(15, len(posts))], key=lambda row: row["views"])["post_id"],
                               *[row["post_id"] for row in posts[-3:]]])
     details = [row for row in posts if row["post_id"] in selected]
-    work_results = verified_jobs(details, lambda post: watch_details(post, account))
+    work_results = verified_jobs(details, lambda post: watch_details(post, account), keep_error=True)
     original_coverage = []
     for row, (detail, error) in zip(details, work_results):
         if detail:
             row.update(detail)
-        original_coverage.append({"url": row["url"], "verified": bool(detail), "error": error})
+        original_coverage.append({
+            "url": row["url"], "verified": bool(detail), "error": str(error) if error else None,
+            "playability_status": detail["playability_status"] if detail else getattr(error, "playability_status", None),
+        })
     if pair and not all(row.get("text_coverage") for row in details if row["post_id"] in pair["post_ids"]):
         pair = {}
-    cover_posts = [row for row in details if row["post_id"] in pair.get("post_ids", []) and row.get("description")]
+    if not pair and len(recent_focus) >= 2:
+        pair = {"post_ids": [row["post_id"] for row in recent_focus[:2]],
+                "same_topic": False, "basis": "同频道、同研究窗、同为长视频的近期作品对照。"}
+    focus_ids = set(pair.get("post_ids", [])) | {row["post_id"] for row in recent_focus}
+    cover_posts = [row for row in details if row["post_id"] in focus_ids and row.get("description")]
     captions = verified_jobs(cover_posts, caption_mirror)
     for row, (caption, error) in zip(cover_posts, captions):
         if caption:
@@ -384,6 +553,8 @@ def collect(intake, output):
     materials.append(f"- 已核账号资源 历程｜[目标主页]({homepage}) · [作者频道简介]({channel_page})。")
     materials.append(f"- 已核账号资源 历程｜[目标主页]({homepage}) · [GraphStats 频道作品索引]({graph_url})"
                      "（频道 ID 已核，只覆盖索引收录的长视频）。")
+    if shorts["ids"]:
+        materials.append(f"- 已核频道目录｜[官方 Shorts 页]({shorts['url']}){short_coverage_text(shorts)}")
     for item in values(data, "channelExternalLinkViewModel"):
         title = item.get("title", {}).get("content", "")
         display = item.get("link", {}).get("content", "")
@@ -391,21 +562,28 @@ def collect(intake, output):
             continue
         category = "经营" if any(word in title.casefold() for word in ("support", "patreon", "paypal", "shop")) else "其他渠道"
         materials.append(f"- 已核账号资源 {category}｜[目标主页]({homepage}) · [{title}](https://{display})（频道简介所列）。")
-    materials.extend(project_sources(details, homepage, metadata.get("ownerUrls", []), account))
-    for row in cover_posts:
+    materials.extend(project_sources(details, homepage, metadata.get("ownerUrls", []), account,
+                                     transcript_posts=[row for row in recent_focus if not row.get("caption_source")]))
+    for row in details:
         if row.get("caption_source"):
-            materials.append(f"- 已核原作资料｜[原作]({row['url']}) · [时间标注字幕]({row['caption_source']})（同视频 ID 的公开字幕）。")
+            coverage = next(item for item in original_coverage if item["url"] == row["url"])
+            coverage.update(captions=True, caption_source=row["caption_source"])
+            materials.append(f"- 已核原作资料｜[原作]({row['url']}) · [已核文字来源]({row['caption_source']})"
+                             f"（{row['text_coverage']}）。")
     (output / "公开补证.md").write_text("\n".join(dict.fromkeys(materials)) + "\n", encoding="utf-8")
     csv_write(output / "全部已取条目.csv", posts, list(dict.fromkeys(key for row in posts for key in row)))
     save(output / "公开采集回执.json", {
         "input": intake, "homepage": homepage, "collected_at": snapshot.isoformat(),
-        "coverage": f"{len(posts)} 条同频道长视频，{sum(row['verified'] for row in original_coverage)} 篇原作公开简介，"
-                    f"{len(points)} 个早期订阅归档时间点",
-        "scope": "GraphStats 收录的长视频，不含 Shorts 或已删、未公开作品",
-        "window_beijing": [start.isoformat(), end.isoformat()], "window_complete": False,
+        "coverage": f"历史索引 {len(posts)} 条同频道长视频，研究窗内 {len(scoped_posts)} 条；"
+                    f"{sum(row['verified'] for row in original_coverage)} 篇原作公开简介，{len(points)} 个早期订阅归档时间点",
+        "scope": "GraphStats 收录的长视频，不含 Shorts 或已删、未公开作品"
+                 + (f"。官方 Shorts 页{short_coverage_text(shorts)}" if shorts["ids"] else ""),
+        "window_beijing": [scope_start.isoformat(), scope_end.isoformat()], "window_complete": False,
+        "catalog_window_beijing": [start.isoformat(), end.isoformat()],
+        "in_window_count": len(scoped_posts),
         "index_complete": index_complete, "verified_ids": [row["post_id"] for row in posts],
         "profiles": [{"account_id": account, "url": homepage, "name": metadata.get("title") or channel["title"],
                       "followers": channel.get("subs"), "observed_on": end.isoformat(),
                       "source_url": graph_url, "bio": about[:350]}],
-        "archive_probes": probes, "original_coverage": original_coverage,
+        "archive_probes": probes, "original_coverage": original_coverage, "shorts_shelf": shorts,
     })

@@ -17,7 +17,7 @@ import unittest
 from creator_workflow import (
     BREAKOUT_SLOT, CASE_OVERVIEW, DATA_SECTION, DISTILL_SECTIONS, DISTILL_TEMPLATE_NAME, FEEDBACK_SECTION, WORKS_SECTION,
     accept_evidence, breakout_display, breakout_evidence, breakout_section, breakdown_rows,
-    case_summary, fill_account_resources, fill_breakout, fill_case_assets, fill_timeline, insert_case_evidence,
+    case_summary, fill_account_resources, fill_archive_case, fill_breakout, fill_case_assets, fill_timeline, insert_case_evidence,
     identify, ordinary_views, public_review, user_report_issues,
 )
 from douyin_public import author_pages, compare, featured_row, original_post_id
@@ -67,6 +67,32 @@ def write_csv(path, rows):
 
 
 class SingleReportTest(unittest.TestCase):
+    def test_scoped_case_uses_verified_links_and_dated_catalog(self):
+        correct = "https://graphstats.app/api/channel?q=UCMOqf8ab-42UUQIdVoKwjlQ"
+        typo = correct.replace("UCMO", "UCMo")
+        catalog = "- 2026-11-03 · [原作](https://www.youtube.com/watch?v=JsRiC6vGb1E)，约 114.0 万次观看。"
+        unrelated = f"文章还引了[该地址]({typo})。"
+        manuscript = (
+            f"# 报告\n\n## 发生了什么\n\n- 已核账号资源 历程｜[目录]({typo})\n\n"
+            f"{catalog}\n\n{unrelated}\n\n## 附录\n\n[[已核范围]]\n"
+        )
+        sources = [f"- **历程来源** [目录]({correct})"]
+        from youtube_public import short_coverage_text
+
+        shorts = ("[官方 Shorts 页](https://www.youtube.com/@PracticalEngineeringChannel/shorts)"
+                  + short_coverage_text({"ids": list(range(17)), "missing_dates": [1], "in_window_count": 0}))
+        self.assertIn("已核发布日期 16 个，研究窗口内已核短片 0 条。1 个发布日期未核", shorts)
+        basis = {"scoped_format_pair": True,
+                 "required_rows": {"发生了什么": ["**研究窗口内已核长视频**", catalog],
+                                   DISTILL_SECTIONS[DATA_SECTION]: [shorts]}}
+        result = fill_archive_case(fill_account_resources(manuscript, sources, attach_verified=True),
+                                   basis, attach_frozen=True)
+        self.assertEqual(result.count(catalog), 1)
+        self.assertIn(sources[0], result)
+        self.assertNotIn(f"[目录]({typo})", result)
+        self.assertIn(unrelated, result)
+        self.assertIn(shorts, result.split("## 附录", 1)[1])
+
     def setUp(self):
         temporary = TemporaryDirectory(prefix="creator-offline-")
         self.addCleanup(temporary.cleanup)
@@ -161,7 +187,8 @@ class SingleReportTest(unittest.TestCase):
         output = self.tmp / name
         response = self.tmp / f"{name}.md"
         response.write_text(answer, encoding="utf-8")
-        command = [sys.executable, str(ROOT / "agent.py"), "report", str(folder), "--output", str(output),
+        command = [sys.executable, str(ROOT / "agent.py"), "report", *([str(folder)] if folder else []),
+                   "--output", str(output),
                    *(["--question", question] if question else []), *map(str, args)]
         calls = self.tmp / f"{name}.calls"
         env = {**os.environ, "PATH": str(self.tmp) + os.pathsep + os.environ["PATH"],
@@ -190,12 +217,15 @@ class SingleReportTest(unittest.TestCase):
         self.assertEqual(saved.is_file(), result.returncode == 0)
         self.assertFalse((packet / "成稿候选.md").exists())
         basis_path = packet / "单博主核验.json"
-        if saved.is_file() and assembled is None and basis_path.is_file():
+        if saved.is_file() and basis_path.is_file():
             basis = json.loads(basis_path.read_text())
             breakout = basis.get("breakout", {})
             if breakout and (BREAKOUT_SLOT in answer or breakout.get("reading_links")):
                 comparison = basis["required_rows"].get(DISTILL_SECTIONS[WORKS_SECTION], [])
-                assembled = fill_account_resources(answer, basis["external_rows"])
+                assembled = fill_account_resources(assembled if assembled is not None else answer,
+                                                   basis["external_rows"], basis["profile_rows"])
+                if basis.get("scoped_format_pair"):
+                    assembled = fill_archive_case(assembled, basis, attach_frozen=True)
                 assembled = fill_breakout(assembled, breakout, comparison)
                 assembled = fill_timeline(assembled, basis.get("post_timeline", {}), basis.get("career"),
                                           basis.get("posting_rhythm_rows", ()))
@@ -232,6 +262,14 @@ class SingleReportTest(unittest.TestCase):
             "## 附录\n\n" + coverage + "\n\n" + scope,
         )) + "\n"
 
+    def test_prefixed_profile_row_uses_exact_frozen_snapshot(self):
+        row = ("[账号主页](https://space.bilibili.com/25150941)的公开快照"
+               "（2026-11-25）记录有 3,588,272 粉丝。")
+        copied = "- 已核账号资源：" + row
+        altered = copied.replace("3,588,272", "3,588,273")
+        self.assertEqual(fill_account_resources(copied + "\n" + altered, [], [row]),
+                         "- " + row + "\n" + altered)
+
     def test_default_save_rejects_the_collapsed_account_report(self):
         folder, profile, urls, _, rows = self.fixture("B站")
         collapsed = "\n\n".join((
@@ -265,6 +303,171 @@ class SingleReportTest(unittest.TestCase):
         receipt, _ = self.report(folder, wrong, "different-video-lead", *args)
         self.assertIn("导语首条原作须与爆点代表作一致", receipt["template_issues"])
 
+    def test_save_rejects_transcript_as_picture_and_preserves_evidence(self):
+        folder, profile, urls, _, rows = self.fixture("B站")
+        (folder / "公开采集回执.json").write_text(json.dumps({
+            "window_beijing": ["2026-01-01", "2026-01-06"],
+        }))
+        scope = "2026-01-01 至 2026-01-06（北京时间）的公开检索样本里有 3 条目标投稿。主页全部投稿未核。"
+        answer = self.distill_answer(urls, rows, scope)
+        examples = {
+            "transcript-as-image": "从一个能看见灯亮的场面切入。",
+            "unverified-footage": "这一段只有口述和器材清单可核，现场画面能证明器具出现过，但补给是否按说的方式工作，本次没有可核的实测画面。",
+            "narrated-time-misattributed-to-frame": "在第 1 分钟，片中人物复盘上集。抽看的画格里，这一段是车库里的讲解镜头，人站在车旁对着零件说话，画面上还压着上一集的成绩字卡。",
+        }
+        for name, claim in examples.items():
+            with self.subTest(name=name):
+                faulty = answer.replace("把成品放在桌上，读者先看到要做到的样子。", claim)
+                receipt, _ = self.report(folder, faulty, name, "--account", profile, "--niche", "木工")
+                out = self.tmp / name
+                self.assertIn("原作画面判断须引用已核画格与对应秒点。逐字稿中的回述只支持作者原话。", receipt["template_issues"])
+                self.assertFalse((out / "报告.md").exists())
+                self.assertEqual((out / "依据" / "未通过原稿.md").read_text(), faulty)
+                self.assertEqual(json.loads((out / "取数回执.json").read_text())["account_url"], profile)
+
+    def test_save_keeps_a_personal_update_out_of_the_same_format_comparison(self):
+        folder, profile, urls, _, rows = self.fixture("YouTube")
+        (folder / "公开采集回执.json").write_text(json.dumps({
+            "window_beijing": ["2026-01-01", "2026-01-06"],
+            "catalog_window_beijing": ["2025-01-01", "2026-01-06"],
+        }))
+        review = folder / "review.json"
+        review.write_text(json.dumps({"comparison": {"same_topic": False, "post_ids": ["1", "3"]}}))
+        scope = "2026-01-01 至 2026-01-06（北京时间）的公开检索样本里有 3 条目标投稿。主页全部投稿未核。"
+        scope += ("\n比较范围是 2026-01-01 到 2026-01-06（北京时间）发出的作品。"
+                  "这里对照的是能查到的作品，主页同期其他作品可能未收录。\n"
+                  "同一种形式里，同一天能查到同项数据的作品少于三条，无法比较代表作和其他作品的中位数。")
+        answer = self.distill_answer(urls, rows, scope, rank="观看")
+        insertion = "## 踩过的坑"
+        issue = "「为什么能爆」把目录中的非对照作品纳入了已核同形式比较。"
+        for name, description in {
+            "mixed-update": f"[个人近况]({urls[1]})与[工程视频]({urls[0]})纳入同形式比较。",
+            "excluded-update": f"[个人近况]({urls[1]})不纳入同形式比较，只列在作品目录。",
+        }.items():
+            with self.subTest(name=name):
+                draft = answer.replace(insertion, f"{description}\n\n{insertion}")
+                receipt, _ = self.report(folder, draft, name, "--account", profile, "--niche", "木工",
+                                         "--review", review)
+                issues = receipt["template_issues"]
+                if name == "mixed-update":
+                    self.assertIn(issue, issues)
+                else:
+                    self.assertNotIn(issue, issues)
+                    self.assertTrue((self.tmp / name / "报告.md").is_file(), issues)
+
+    def test_save_rejects_using_unequal_viewing_windows_to_rank_openings(self):
+        folder, profile, urls, _, rows = self.fixture("B站")
+        answer = self.distill_answer(urls, rows)
+        source = f"[给出结果]({urls[0]})的累计播放比[补材料]({urls[2]})多"
+        issue = "不能用不同上线时长的累计公开指标证明开场、内容效果或观众偏好。"
+        for name, sentence in {
+            "unequal-window-claimed-performance": f"{source}，证明它的开场更有效。",
+            "unequal-window-explained": f"{source}，不能据此证明开场更有效。",
+        }.items():
+            with self.subTest(name=name):
+                draft = answer.replace("## 踩过的坑", f"{sentence}\n\n## 踩过的坑")
+                receipt, _ = self.report(folder, draft, name, "--account", profile, "--niche", "木工")
+                if name == "unequal-window-claimed-performance":
+                    self.assertIn(issue, receipt["template_issues"])
+                else:
+                    self.assertEqual(receipt["template_issues"], [])
+
+    def test_save_rejects_a_verified_work_misclassified_as_inside_the_window(self):
+        folder, profile, urls, _, rows = self.fixture("B站")
+        catalog = folder / "全部已取条目.csv"
+        with catalog.open() as stream:
+            posts = list(csv.DictReader(stream))
+        older = urls[0][:-1] + "5"
+        title = "早期示范？"
+        posts.append(dict(posts[0], post_id=5, title=title, url=older,
+                          published_at="2025-12-31", within_30_days="false"))
+        write_csv(catalog, posts)
+        scope = "本次指定 2026-01-01 至 2026-01-06（Asia/Shanghai）。已核窗内 3 条。该窗口尚未核齐。"
+        answer = self.distill_answer(urls, rows, scope).replace("本次核对 3 条", "本次核对 4 条")
+        answer = answer.replace("3/3", "4/4").replace("0/3", "0/4")
+        issue = "「发生了什么」把窗外作品写进了本次研究窗口。"
+        for name, claim in {
+            "outside-work-counted-inside": (
+                f"同一窗口里还有一条普通作品 [{title}]({older})（2025-12-31），用来讲木工。"),
+            "inside-work-and-dated-history": (
+                f"同一窗口里还有一条普通作品 [讲做法]({urls[1]})（2026-01-02）；"
+                f"窗口外的历史参照是 [{title}]({older})（2025-12-31）。"),
+        }.items():
+            with self.subTest(name=name):
+                draft = answer.replace("## 为什么能爆", f"{claim}\n\n## 为什么能爆")
+                receipt, _ = self.report(folder, draft, name, "--account", profile, "--niche", "木工",
+                                         "--window-start", "2026-01-01", "--window-end", "2026-01-06")
+                if name == "outside-work-counted-inside":
+                    self.assertIn(issue, receipt["template_issues"])
+                    self.assertIn({"url": older, "published_date": "2025-12-31"},
+                                  receipt["template_diagnostics"][0]["outside_window_works"])
+                else:
+                    self.assertEqual(receipt["template_issues"], [])
+
+    def test_save_explains_which_original_must_accompany_a_transcript(self):
+        folder, profile, urls, _, rows = self.fixture("B站")
+        (folder / "公开采集回执.json").write_text(json.dumps({
+            "window_beijing": ["2026-01-01", "2026-01-06"],
+        }))
+        scope = "2026-01-01 至 2026-01-06（北京时间）的公开检索样本里有 3 条目标投稿。主页全部投稿未核。"
+        answer = self.distill_answer(urls, rows, scope)
+        original, wrong = urls[:2]
+        transcript = "https://example.org/transcripts/fixture"
+        material = self.tmp / "核读.md"
+        material.write_text(f"- 已核原作资料｜[原作]({original}) · [逐字稿]({transcript})\n")
+        args = ("--account", profile, "--niche", "木工", "--material", material)
+        citation = f"切割顺序见[逐字稿]({transcript})。"
+        insert = "## 踩过的坑"
+        bad = answer.replace(insert, f"[另一部作品]({wrong})。{citation}\n\n{insert}")
+        rejected, prompt = self.report(folder, bad, "wrong-transcript-pair", *args)
+        self.assertIn("正文引用了未经确认归属或与本题无关的作品及外部来源", rejected["template_issues"])
+        finding = next(row for row in rejected["template_diagnostics"] if transcript in row.get("sources", []))
+        self.assertEqual(finding["required_source_anchors"], {transcript: [original]})
+        self.assertIn(f"[对应原作]({original}) · [已核资料]({transcript})", prompt)
+        good = answer.replace(insert, f"[对应原作]({original})。{citation}\n\n{insert}")
+        accepted, _ = self.report(folder, good, "correct-transcript-pair", *args)
+        self.assertEqual(accepted["template_issues"], [])
+
+        unpaired = answer.replace(insert, f"{citation}\n\n{insert}")
+        assembled = unpaired.replace(citation, citation[:-1] + f"（[对应原作]({original})）。")
+        recovered, _ = self.report(folder, unpaired, "recover-unambiguous-transcript", *args, assembled=assembled)
+        self.assertEqual(recovered["template_issues"], [])
+        published = (self.tmp / "recover-unambiguous-transcript" / "报告.md").read_text()
+        self.assertIn(f"[逐字稿]({transcript})（[对应原作]({original})）", published)
+
+        other_transcript = "https://example.org/transcripts/other-fixture"
+        with material.open("a") as handle:
+            handle.write(f"- 已核原作资料｜[原作]({wrong}) · [逐字稿]({other_transcript})\n")
+        other = f"对读[另一部原作]({wrong})的[逐字稿]({other_transcript})。"
+        comparison = unpaired.replace(citation, citation + other)
+        assembled = assembled.replace("）。\n\n" + insert, "）。" + other + "\n\n" + insert)
+        recovered, _ = self.report(folder, comparison, "recover-transcript-with-other-paired-work",
+                                   *args, assembled=assembled)
+        self.assertEqual(recovered["template_issues"], [])
+
+    def test_youtube_platform_section_can_cite_the_verified_channel_about_page(self):
+        folder, profile, urls, _, rows = self.fixture("YouTube")
+        (folder / "公开采集回执.json").write_text(json.dumps({
+            "window_beijing": ["2026-01-01", "2026-01-06"],
+        }))
+        about = profile + "/about"
+        source = f"- 已核账号资源 历程｜[账号主页]({profile}) · [作者频道简介]({about})。"
+        material = self.tmp / "核读.md"
+        material.write_text(source + "\n", encoding="utf-8")
+        scope = "2026-01-01 至 2026-01-06（北京时间）的公开检索样本里有 3 条目标投稿。主页全部投稿未核。"
+        answer = self.distill_answer(urls, rows, scope).replace(
+            "## 为什么能爆", source + "\n\n## 为什么能爆"
+        ).replace("目前可以沿主页找新的入门作品。", f"[作者频道简介]({about})列出了其他渠道。")
+        args = ("--account", profile, "--niche", "木工", "--material", material)
+        accepted, _ = self.report(folder, answer, "verified-channel-about", *args)
+        self.assertEqual(accepted["template_issues"], [])
+
+        wrong = "https://www.youtube.com/@another/about"
+        draft = answer.replace(f"[作者频道简介]({about})列", f"[作者频道简介]({wrong})列")
+        rejected, _ = self.report(folder, draft, "unverified-channel-about", *args)
+        finding = next(row for row in rejected["template_diagnostics"] if wrong in row.get("sources", []))
+        self.assertEqual(finding["section"], "平台全景")
+
     def test_default_save_inserts_frozen_breakout_and_checks_its_placement(self):
         folder, profile, urls, _, rows = self.fixture("B站")
         (folder / "公开采集回执.json").write_text(json.dumps({
@@ -295,6 +498,37 @@ class SingleReportTest(unittest.TestCase):
         for name, draft in (("misplaced", misplaced), ("forged", answer.replace(BREAKOUT_SLOT, "自算 99 倍"))):
             rejected, _ = self.report(folder, draft, name, *args)
             self.assertIn("爆点须独立成节，节内只保留已核爆点占位符", rejected["template_issues"])
+
+    def test_revision_preserves_source_request_and_parent_report_through_the_report_cli(self):
+        folder, profile, urls, _, rows = self.fixture("B站")
+        (folder / "公开采集回执.json").write_text(json.dumps({"window_beijing": ["2026-01-01", "2026-01-06"]}))
+        scope = "2026-01-01 至 2026-01-06（北京时间）的公开检索样本里有 3 条目标投稿。主页全部投稿未核。"
+        draft = self.distill_answer(urls, rows, scope)
+        args = ("--account", profile, "--niche", "木工")
+        original, _ = self.report(folder, draft, "revision-parent", *args)
+        self.assertEqual(original["template_issues"], [])
+        parent = self.tmp / "revision-parent"
+        original_md = (parent / "报告.md").read_bytes()
+        edited = draft.replace("拍一遍示范。", "拍一遍清晰的示范。")
+        request = "第二步改成拍一遍清晰的示范。"
+        options = (*args, "--revise-report", str(parent), "--revision", request)
+        result, prompt = self.report(None, edited, "revision-child", *options)
+        self.assertEqual(result["template_issues"], [])
+        self.assertEqual(result["source_files_sha256"], original["source_files_sha256"])
+        self.assertEqual(result["question_sha256"], original["question_sha256"])
+        self.assertEqual(result["requested_revision"]["report_sha256"], original["report_sha256"])
+        self.assertIn(request, prompt)
+        self.assertIn(draft, prompt)
+        self.assertEqual((parent / "报告.md").read_bytes(), original_md)
+
+        with (folder / "全部已取条目.csv").open("a") as changed_source:
+            changed_source.write("\n")
+        rejected = subprocess.run([sys.executable, str(ROOT / "agent.py"), "report", *options,
+                                   "--question", "请分析这个账号的栏目", "--output", str(self.tmp / "revision-stale")],
+                                  text=True, capture_output=True, timeout=20)
+        self.assertEqual(rejected.returncode, 2)
+        self.assertIn("冻结来源已变化", rejected.stderr)
+        self.assertFalse((self.tmp / "revision-stale/依据/实际发送.md").exists())
 
     def test_comparable_counterexample_must_inform_pitfall_and_trial_through_the_report_cli(self):
         folder, profile, urls, _, rows = self.fixture("B站")
@@ -928,6 +1162,7 @@ class SingleReportTest(unittest.TestCase):
         for name, invalid in (
             ("wrong-sample-count", answer.replace("播放量 3 条", "播放量 4 条")),
             ("unsupported-plays", answer.replace("可比较公开互动", "播放量共 20 万")),
+            ("missing-plays-filled-with-zero", answer.replace("可比较公开互动", "播放量共 0 次")),
             ("unsupported-conversion", answer + "\n转化率为 12%。\n"),
         ):
             rejected, _ = self.report(folder, invalid, name, *args)
@@ -953,6 +1188,41 @@ class SingleReportTest(unittest.TestCase):
         answer = self.distill_answer(urls, rows).replace("这个账号讲木工入门，拿做好的东西告诉新手今天能学会什么。", "请分析这个账号的栏目")
         receipt, _ = self.report(folder, answer, "echo", "--account", profile, "--niche", "木工")
         self.assertIn("开头缺少账号介绍与可用原作核对的发现", receipt["template_issues"])
+
+    def test_bilibili_rejects_unsupported_audience_and_cross_channel_inferences(self):
+        folder, profile, urls, _, rows = self.fixture("B站")
+        answer = self.distill_answer(urls, rows)
+        bad = answer.replace("目前公开材料未确认经营入口。", (
+            f"[给出结果]({urls[0]})的简介写着「所有视频首发在微博或微信公众号」，"
+            "说明它把 B 站当主阵地、把其它平台当分发口。"
+        )).replace("初学者有时还认不出对应的配件。", (
+            "这也是为什么长集的收藏与投币会更集中——观众愿意留一条以后照着做的参考。"
+        ))
+        rejected, _ = self.report(folder, bad, "inferred", "--account", profile, "--niche", "木工")
+        self.assertIn("跨平台主次和分发关系须有已核渠道来源，原作简介的首发自述须归给作者",
+                      rejected["template_issues"])
+        self.assertIn("不能仅用互动计数推断观众动机，请分开陈述计数与可核留言",
+                      rejected["template_issues"])
+        bounded = answer.replace("初学者有时还认不出对应的配件。",
+                                 "可用收藏做对照，观众为何收藏仍待确认。").replace(
+            "目前公开材料未确认经营入口。",
+            f"[给出结果]({urls[0]})的旧简介里作者说会在微博和公众号首发，这是当时的自述。"
+            "跨平台的实际发布时间没有核到，因此不判断主阵地和分发关系。",
+        )
+        wrong_role = answer.replace("目前可以沿主页找新的入门作品。", f"主渠道是[B站主页]({profile})。")
+        rejected, _ = self.report(folder, wrong_role, "main-channel", "--account", profile, "--niche", "木工")
+        self.assertIn("跨平台主次和分发关系须有已核渠道来源，原作简介的首发自述须归给作者",
+                      rejected["template_issues"])
+        accepted, _ = self.report(folder, bounded,
+                                  "bounded", "--account", profile, "--niche", "木工")
+        self.assertEqual(accepted["template_issues"], [])
+        no_order = bounded.replace("因此不判断主阵地和分发关系。", "所以这里不判断主阵地或分发顺序。")
+        accepted, _ = self.report(folder, no_order, "bounded-order", "--account", profile, "--niche", "木工")
+        self.assertEqual(accepted["template_issues"], [])
+        mixed = no_order.replace("分发顺序。", "分发顺序。B 站实际还是账号的主渠道。")
+        rejected, _ = self.report(folder, mixed, "bounded-and-asserted", "--account", profile, "--niche", "木工")
+        self.assertIn("跨平台主次和分发关系须有已核渠道来源，原作简介的首发自述须归给作者",
+                      rejected["template_issues"])
 
     def test_distill_rank_keeps_video_and_note_separate(self):
         folder, profile, urls, _, rows = self.fixture("抖音")
@@ -1125,6 +1395,35 @@ class SingleReportTest(unittest.TestCase):
                 self.assertFalse(any(row.startswith("| 同题原作")
                                      for row in basis["required_rows"].get("代表作品怎么讲", [])))
 
+    def test_original_time_requires_the_matching_work_in_each_paragraph(self):
+        folder, profile, urls, _, rows = self.fixture("B站")
+        record = {"posts": list(load_posts(folder).values()), "comments": []}
+        readings = {str(index): {"kind": "公开音轨转写", "duration_seconds": 600, "segments": [
+            {"start": 62, "end": 68, "text": "先交代用料"},
+            {"start": 483, "end": 585, "text": "最后展示成品"},
+        ]} for index in (1, 3)}
+        intake = {"target": "90000", "platform": "B站", "profiles": [], "source_dir": str(folder),
+                  "account_url": profile, "niche": "木工", "collected_at": "2026-01-06", "scope": "三条测试投稿",
+                  "original_readings": readings}
+        basis = accept_evidence(record, intake, {"comparison": {"post_ids": ["1", "3"]}},
+                                metric_value, window_status, source_key, METRIC_NAMES, distill=True)
+        basis["external_rows"] = []
+        self.assertEqual(basis["same_topic_reading"], [urls[0], urls[2]])
+        paragraphs = [
+            f"[给出结果]({urls[0]})在第 1 分钟交代用料，第 8 分钟展示做完的样子。",
+            f"[补材料]({urls[2]})在第 1 分钟谈选料，第 8 分钟摆出做好后的两种成品。",
+        ]
+        answer = self.distill_answer(urls, rows).replace(BREAKOUT_SLOT, BREAKOUT_SLOT + "\n\n" + "\n\n".join(paragraphs))
+        for draft, expected in [
+            (answer, []),
+            (answer.replace(paragraphs[1], paragraphs[1].replace(urls[2], urls[0])), [urls[2]]),
+            (answer.replace(paragraphs[1], paragraphs[1].replace("第 8", "第 4")), [urls[2]]),
+        ]:
+            with self.subTest(expected=expected):
+                issues = user_report_issues(draft, basis, intake, record, source_key)
+                self.assertEqual([issue.split("：", 1)[1] for issue in issues
+                                  if issue.startswith("同题原作已取得前后段时间轴")], expected)
+
     def test_public_snapshot_without_collection_reports_candidate_scope(self):
         folder, profile, urls, review, work_rows = self.fixture("B站")
         (folder / "公开采集回执.json").write_text(json.dumps({
@@ -1134,9 +1433,36 @@ class SingleReportTest(unittest.TestCase):
         scope = "2026-01-01 至 2026-01-06（北京时间）的公开检索样本里有 3 条目标投稿。主页全部投稿未核。"
         answer = self.distill_answer(urls, work_rows, scope)
         receipt, prompt = self.report(folder, answer, "no-collection", "--account", profile, "--niche", "木工")
+        intake = json.loads((self.tmp / "no-collection" / "取数回执.json").read_text())
+        self.assertEqual(intake["collection_mode"], "import")
+        self.assertEqual(intake["collection_counts"], {
+            "verified_originals": 3, "repost_rows": 0, "originals_with_numeric_views": 3,
+            "originals_without_verified_date": 0, "originals_in_window": 3, "linked_comment_samples": 0,
+            "homepage_count": None, "window_complete": False,
+        })
         self.assertEqual(receipt["template_issues"], [])
         self.assertIn(scope, prompt)
         self.assertNotIn("「None」公开合集", prompt)
+
+    def test_youtube_comment_link_reaches_writer_and_rejects_wrong_post(self):
+        folder, profile, urls, _, rows = self.fixture("YouTube")
+        comment_id = "UgwX7krC3MPy5V_oRhh4AaABAg"
+        write_csv(folder / "评论样本.csv", [
+            dict(post_id=1, comment_id=comment_id, post_url=urls[0], text="家里没电锯能做吗？", sample_method="测试首屏"),
+        ])
+        anchor = f"{urls[0]}&lc={comment_id}"
+        quote = f"- 「家里没电锯能做吗？」[原评论]({anchor})"
+        scope = "读到 1 条作品下的 1 条评论正文，仅覆盖所取样本。"
+        good = self.distill_answer(urls, rows, scope=scope, rank="点赞") + f"\n{quote}\n"
+        args = ("--account", profile, "--niche", "木工")
+        receipt, prompt = self.report(folder, good, "youtube-comment", *args)
+        self.assertEqual(receipt["template_issues"], [])
+        self.assertIn(anchor, prompt)
+        for name, url in (("wrong-post", anchor.replace(urls[0], urls[1])),
+                          ("wrong-id", anchor + "wrong"), ("duplicate-id", anchor + "&lc=wrong")):
+            with self.subTest(name=name):
+                rejected, _ = self.report(folder, good.replace(anchor, url), name, *args)
+                self.assertIn("无法归到原帖的评论链接", " ".join(rejected["template_issues"]))
 
     def test_single_report_different_intents_and_wrong_quote_or_work_before_save(self):
         folder, profile, urls, _, rows = self.fixture("抖音")
@@ -1181,8 +1507,14 @@ class SingleReportTest(unittest.TestCase):
         }
         for label, (draft, reason) in variants.items():
             with self.subTest(label=label):
-                issues = self.report(folder, draft, label, *args)[0]["template_issues"]
-                self.assertIn(reason, " ".join(issues))
+                rejected, _ = self.report(folder, draft, label, *args)
+                self.assertIn(reason, " ".join(rejected["template_issues"]))
+                if label == "wrong-timing":
+                    finding, = (row for row in rejected.get("template_diagnostics", []) if "moment_url" in row)
+                    self.assertEqual(finding["section"], "附录")
+                    self.assertEqual(finding["moment_url"], f"{urls[0]}?t=2")
+                    self.assertEqual(finding["original_url"], urls[0])
+                    self.assertFalse(finding["verified_moment_rows"])
 
         source = folder / "评论样本.csv"
         before = source.read_bytes()

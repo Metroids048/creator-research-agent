@@ -1,14 +1,59 @@
 """Regression fixtures for same-topic selection and public source binding."""
 
+from datetime import date
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 from creator_workflow import CASE_BREAKOUT, CASE_HISTORY, case_summary, fill_case_assets, fill_timeline
-from youtube_public import project_sources, topic_comparison
+import youtube_public
+from youtube_public import project_sources, topic_comparison, watch_details
 
 
 class YouTubeCaseTests(unittest.TestCase):
+    def test_recent_question_uses_snapshot_days_and_excludes_historical_leader(self):
+        posts = [
+            {"post_id": "old", "published_at": "2022-04-21", "views": 8000000},
+            {"post_id": "border", "published_at": "2026-10-26", "views": 300000},
+            {"post_id": "recent", "published_at": "2026-11-17", "views": 100000},
+        ]
+        start, selected = youtube_public.research_scope(posts, date(2026, 11, 24), "分析近 30 天的作品")
+        self.assertEqual(start, date(2026, 10, 26))
+        self.assertEqual([row["post_id"] for row in selected], ["border", "recent"])
+        self.assertEqual(youtube_public.research_scope(posts, date(2026, 11, 24), "梳理账号演变")[1], posts)
+
+    def test_login_gate_is_not_misreported_as_an_identity_mismatch(self):
+        post = {"url": "https://www.youtube.com/watch?v=testvideo11", "post_id": "testvideo11"}
+        page = b'ytInitialPlayerResponse = {"playabilityStatus":{"status":"LOGIN_REQUIRED"}};'
+        with patch("youtube_public.fetch", return_value=page):
+            with self.assertRaisesRegex(ValueError, "LOGIN_REQUIRED"):
+                watch_details(post, "expected-channel")
+
+    def test_matching_description_does_not_prove_video_playback(self):
+        post = {"url": "https://www.youtube.com/watch?v=testvideo11", "post_id": "testvideo11"}
+        page = (b'ytInitialPlayerResponse = {"playabilityStatus":{"status":"LOGIN_REQUIRED"},'
+                b'"videoDetails":{"channelId":"expected-channel","videoId":"testvideo11","shortDescription":"The author describes a pump."}};')
+        with patch("youtube_public.fetch", return_value=page):
+            detail = watch_details(post, "expected-channel")
+            self.assertEqual(detail["description"], "The author describes a pump.")
+            self.assertEqual(detail["playability_status"], "LOGIN_REQUIRED")
+            with self.assertRaisesRegex(ValueError, "不符"):
+                watch_details(post, "other-channel")
+
+    def test_shorts_date_uses_matching_player_identity_and_source_timezone(self):
+        page = (b'ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},'
+                b'"videoDetails":{"channelId":"owner","videoId":"oEV3FYaRULQ"},'
+                b'"microformat":{"playerMicroformatRenderer":{"publishDate":"2022-11-28T10:02:46-08:00"}}};')
+        with patch("youtube_public.fetch", return_value=page) as fetch:
+            detail = youtube_public.shorts_details("oEV3FYaRULQ", "owner")
+            fetch.assert_called_with("https://www.youtube.com/shorts/oEV3FYaRULQ")
+            self.assertEqual(detail["published_at"], "2022-11-28T10:02:46-08:00")
+            self.assertEqual(detail["playability_status"], "OK")
+            with self.assertRaisesRegex(ValueError, "不符"):
+                youtube_public.shorts_details("oEV3FYaRULQ", "other-channel")
+            with self.assertRaisesRegex(ValueError, "不符"):
+                youtube_public.shorts_details("testvideo11", "owner")
+
     def test_nearby_sequel_precedes_later_title_match(self):
         posts = [
             {"post_id": "first", "title": "The smallest home weather station", "published_at": "2020-07-05", "views": 10000},

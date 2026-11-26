@@ -15,8 +15,10 @@ import re
 from statistics import median
 from time import monotonic
 from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from bilibili_browser import chromium_launch_options, read_embedded_players, read_video_pages
 from bilibili_media import collect_readings
 from posting_series import CAREER_FILE
 
@@ -155,7 +157,7 @@ def csv_write(path, rows, columns=None):
 def playback_shelf(mid, receipt):
     """Read the public player's account playlist in publication order."""
     source = f"https://www.bilibili.com/list/{mid}"
-    shelf = {"source": source, "pages": [], "complete": False}
+    shelf = {"source": source, "pages": [], "invalid_page_responses": [], "complete": False}
     receipt["archive_shelf"] = shelf
     rows, cursor, used_cursors = {}, 0, {0}
     mid = str(mid)
@@ -166,11 +168,15 @@ def playback_shelf(mid, receipt):
         pass
     for page in count(1):
         try:
-            payload, url = public_get("/x/v2/medialist/resource/list", type=1, biz_id=mid,
-                                      ps=100, oid=cursor, otype=2, sort_field=1)
-            batch = payload.get("media_list")
-            if not isinstance(batch, list) or type(payload.get("has_more")) is not bool:
-                raise ValueError("播放器未返回有效列表")
+            for _ in range(2):
+                payload, url = public_get("/x/v2/medialist/resource/list", type=1, biz_id=mid,
+                                          ps=100, oid=cursor, otype=2, sort_field=1)
+                batch = payload.get("media_list") if isinstance(payload, dict) else None
+                if isinstance(batch, list) and type(payload.get("has_more")) is bool:
+                    break
+                shelf["invalid_page_responses"].append({"page": page, "cursor_in": cursor, "source": url})
+            else:
+                raise ValueError("同一游标两次未返回有效列表")
             new_ids = 0
             for item in batch:
                 author, pid, stamp = str(item["upper"]["mid"]), item.get("bv_id", ""), item["pubtime"]
@@ -187,7 +193,7 @@ def playback_shelf(mid, receipt):
                              "views": views if type(views) is int and views >= 0 else None,
                              "url": f"https://www.bilibili.com/video/{pid}/", "page": page, "source_url": url}
                 new_ids += 1
-            shelf["pages"].append({"page": page, "source": url, "new_ids": new_ids,
+            shelf["pages"].append({"page": page, "cursor_in": cursor, "source": url, "new_ids": new_ids,
                                    "reported_total": payload.get("total_count"), "has_more": payload["has_more"]})
             if not payload["has_more"]:
                 shelf["reached_end"] = True
@@ -300,13 +306,15 @@ def historical_followers(mid, first_day, profile, account_url, output):
         points = [row for row in workers.map(lookup, snapshots)
                   if row and first_day <= row["date"] < profile["observed_on"]]
     if not points:
-        return
+        return 0
+    historical_count = len(points)
     if type(profile.get("followers")) is int and profile["followers"] >= 0:
         points.append({"date": profile["observed_on"], "count": profile["followers"],
                        "kind": "公开统计", "url": profile["source_url"]})
     payload = {"account_url": account_url, "observed_on": profile["observed_on"], "source_url": root,
                "followers": sorted(points, key=lambda row: row["date"])}
     (output / CAREER_FILE).write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    return historical_count
 
 
 def follower_snapshot(html, mid, url):
@@ -340,7 +348,7 @@ async def ordinary_posts(mid, receipt):
     window_closed_at = None
     async with async_playwright() as runner:
         try:
-            browser = await runner.chromium.launch(channel="chrome", headless=True)
+            browser = await runner.chromium.launch(headless=True, **chromium_launch_options())
         except Error as exc:
             receipt["pages"].append({"source": url, "page": 1, "new_ids": 0,
                                      "stop": f"普通投稿页浏览器无法启动（{type(exc).__name__}）"})
@@ -406,6 +414,7 @@ async def ordinary_posts(mid, receipt):
 
 def series_posts(mid, receipt, seen):
     """Public series and seasons supplement the archive list without closing its window."""
+    details = {}
     for index in range(1, 6):
         catalog, source = public_get("/x/polymer/web-space/seasons_series_list", mid=mid, page_num=index, page_size=20)
         lists = catalog["items_lists"]
@@ -444,6 +453,24 @@ def series_posts(mid, receipt, seen):
                     members.update({row["bvid"]: {"id": row["bvid"], "day": entries[row["bvid"]],
                                                 "title": row.get("title") or ""}
                                     for row in archives if row.get("bvid") in entries})
+                    # A Bilibili creator collection contains their own submissions.
+                    # Series, preview lists, and conflicting identifiers do not establish authorship.
+                    batch_meta = batch.get("meta") if "stop" not in log and kind == "seasons" else None
+                    if (isinstance(batch_meta, dict) and str(batch_meta.get("mid")) == mid
+                            and batch_meta.get("season_id") == meta[field]):
+                        for row in archives:
+                            pid = row.get("bvid", "")
+                            if (not re.fullmatch(r"BV[0-9A-Za-z]{10}", pid)
+                                    or not isinstance(row.get("title"), str) or not row["title"].strip()
+                                    or any(type(row.get(key)) is not int or row[key] <= 0
+                                           for key in ("aid", "pubdate", "duration"))):
+                                continue
+                            details[pid] = ({
+                                "owner": {"mid": int(mid), "name": None}, "bvid": pid,
+                                **{key: row[key] for key in ("aid", "pubdate", "duration", "title")},
+                                "desc": "", "stat": row.get("stat") or {}, "pic": row.get("pic"),
+                                "text_coverage": "作者公开合集标题",
+                            }, source)
                     if len(members) == meta.get("total"):
                         log.setdefault("stop", "已达到该系列条目总数")
                     if "stop" in log:
@@ -459,6 +486,7 @@ def series_posts(mid, receipt, seen):
                     })
         if index * 20 >= lists["page"]["total"]:
             break
+    return details
 
 
 def selected_posts(seen, start, end):
@@ -508,11 +536,33 @@ def recent_comparison(posts, collections, baseline):
                             if post["within_30_days"] or post["post_id"] in baseline])
 
 
+def embed_targets(posts, observations):
+    """Resolve the exact single-part media for an already verified author and work."""
+    for post in posts:
+        pid = post["post_id"]
+        log = observations.setdefault(pid, {"url": post["url"], "frames": []})
+        try:
+            parts, source = public_get("/x/player/pagelist", bvid=pid)
+            if (not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], dict)):
+                raise ValueError("未取得单分 P 对应的播放稿件")
+            cid, duration = parts[0].get("cid"), parts[0].get("duration")
+            if (type(cid) is not int or cid <= 0 or parts[0].get("page") != 1
+                    or type(duration) is not int or duration != post["duration_seconds"]):
+                raise ValueError("官方分 P 的稿件或时长与已核作品不符")
+            log["embed_parts_source"] = source
+            log["verified_part"] = {"cid": cid, "page": 1, "duration": duration}
+            yield {**post, "cid": cid}
+        except (OSError, ValueError) as exc:
+            log["embed_parts_error"] = str(exc)
+
+
 def live_details(intake, mid, output, time):
     import asyncio
 
     start = (time.date() - timedelta(days=29)).isoformat()
     end = time.date().isoformat()
+    if intake.get("requested_timezone") == "Asia/Shanghai" and intake.get("requested_window"):
+        start, end = intake["requested_window"]
     receipt = {"input": intake, "collected_at": time.isoformat(), "window_beijing": [start, end],
                "pages": [], "catalog_pages": [], "window_complete": False, "coverage": "尚无可绑定作品"}
     output.mkdir(parents=True, exist_ok=True)
@@ -535,10 +585,29 @@ def live_details(intake, mid, output, time):
         if shelf["complete"]:
             receipt["window_complete"] = True
             ordinary = seen.copy()
+        season_details = {}
         try:
-            series_posts(mid, receipt, seen)
+            season_details = series_posts(mid, receipt, seen)
         except (ValueError, OSError, KeyError) as exc:
             receipt["series_error"] = str(exc)
+        if not shelf["complete"]:
+            groups = receipt.get("collections", [])
+            catalog = "栏目作品参考.csv"
+            receipt["supplementary_catalog"] = {
+                "source": f"https://space.bilibili.com/{mid}/lists",
+                "groups": len(groups),
+                "discovered_unique_ids": len({item["id"] for group in groups for item in group["members"]}),
+                "verified_creator_ids": len(season_details),
+                "file": catalog if season_details else None,
+            }
+            if season_details:
+                rows = [{
+                    "post_id": row["bvid"], "title": row["title"], "published_at": date_at(row["pubdate"]),
+                    "duration_seconds": row["duration"],
+                    "url": f"https://www.bilibili.com/video/{row['bvid']}/", "source_url": source,
+                } for row, source in season_details.values()]
+                rows.sort(key=lambda row: (row["published_at"], row["post_id"]), reverse=True)
+                csv_write(output / catalog, rows, list(rows[0]))
         # A supplemental catalogue cannot extend a complete ordinary posting window.
         inside, reference = selected_posts(ordinary if receipt["window_complete"] else seen, start, end)
         receipt["outside_for_comparison"] = reference
@@ -561,20 +630,49 @@ def live_details(intake, mid, output, time):
                     raise ValueError("作者或稿件 ID 不符")
                 return row, url
             except (OSError, ValueError, KeyError, TypeError) as exc:
-                return None, str(exc)
+                return None, exc
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            results = dict(zip(ids, workers.map(details_for, ids)))
+        blocked = [pid for pid, (row, error) in results.items()
+                   if row is None and isinstance(error, HTTPError) and error.code == 412]
+        if blocked:
+            receipt["detail_api_errors"] = {pid: str(results[pid][1]) for pid in blocked}
+            observations = receipt["watch_page_details"] = {}
+            try:
+                results.update(asyncio.run(read_video_pages(blocked, mid, observations, output=output,
+                                                            frame_ids=inside[:2])))
+            except ImportError:
+                receipt["watch_page_error"] = "公开播放页取数需 Playwright 与 Chrome"
+            from_season = {
+                pid: season_details[pid] for pid in blocked
+                if results[pid][0] is None and pid in season_details
+                and shelf_rows.get(pid, {}).get("owner", mid) == mid
+            }
+            results.update(from_season)
+            receipt["season_detail_fallback"] = {pid: source for pid, (_, source) in from_season.items()}
 
         details = []
-        with ThreadPoolExecutor(max_workers=4) as workers:
-            for pid, (row, value) in zip(ids, workers.map(details_for, ids)):
-                if row is None:
-                    receipt.setdefault("detail_errors", {})[pid] = value
-                    continue
-                detail_day = date_at(row["pubdate"])[:10]
-                if detail_day != seen[pid]:
-                    receipt.setdefault("date_conflicts", {})[pid] = {"list": seen[pid], "detail": detail_day}
-                details.append((row, value))
+        for pid, (row, value) in results.items():
+            if row is None:
+                receipt.setdefault("detail_errors", {})[pid] = str(value)
+                continue
+            detail_day = date_at(row["pubdate"])[:10]
+            if detail_day != seen[pid]:
+                receipt.setdefault("date_conflicts", {})[pid] = {"list": seen[pid], "detail": detail_day}
+            details.append((row, value))
         if not details:
             raise ValueError("普通投稿和公开系列均未取得可绑定作品")
+        oldest = min(
+            [(row["published_at"][:10], row["post_id"], row.get("source_url") or shelf["source"])
+             for row in shelf_rows.values() if row["owner"] == mid]
+            + [(date_at(row["pubdate"])[:10], row["bvid"], source)
+               for row, source in (*details, *season_details.values())],
+            default=None,
+        )
+        if oldest:
+            day, pid, source = oldest
+            receipt["earliest_verified_work"] = {"date": day, "post_id": pid, "source": source}
         receipt["listing_window_complete"] = receipt["window_complete"]
         detail_errors = receipt.get("detail_errors", {})
         date_conflicts = receipt.get("date_conflicts", {})
@@ -615,7 +713,8 @@ def collect(intake, discovery, output):
         ids = list(dict.fromkeys([*in_season, discovery["target_seed"], *discovery["candidate_posts"]]))
         with ThreadPoolExecutor(max_workers=4) as workers:
             details = list(workers.map(view, ids))
-    authors = {d["owner"]["mid"]: d["owner"]["name"] for d, _ in details}
+    authors = {d["owner"]["mid"]: None for d, _ in details}
+    authors.update({d["owner"]["mid"]: d["owner"]["name"] for d, _ in details if d["owner"]["name"]})
     profiles = []
     for mid, name in authors.items():
         try:
@@ -636,7 +735,7 @@ def collect(intake, discovery, output):
                       "url": url, "title": d["title"], "description": d["desc"],
                       "duration_seconds": d["duration"], "published_at": posted_at,
                       "collected_at": collected_at, "within_30_days": start <= posted_at[:10] <= end,
-                      "text_coverage": "标题与作者简介", "source_url": source,
+                      "text_coverage": d.get("text_coverage", "标题与作者简介"), "source_url": source,
                       "cover": d.get("pic"), "chapters": "｜".join(p["part"] for p in d.get("pages", [])[:15]),
                       **{key: value if type(value := d["stat"].get(stat)) is int and value >= 0 else None
                          for key, stat in STATS.items()}})
@@ -674,14 +773,52 @@ def collect(intake, discovery, output):
         receipt["archive"] = archive_analysis(receipt["archive_shelf"], shelf_rows, target_id, end,
                                                pivot_ids)
         profile = next((row for row in profiles if row["account_id"] == target_id), None)
-        if profile and archive.get("first") and archive["first"]["published_at"][:4] <= "2020":
-            historical_followers(target_id, archive["first"]["published_at"][:10], profile, intake["account_url"], output)
+        oldest = receipt.get("earliest_verified_work")
+        if profile and oldest and oldest["date"][:4] <= "2020":
+            observed = historical_followers(target_id, oldest["date"], profile, intake["account_url"], output)
+            receipt["historical_followers"] = {"earliest_verified_work": oldest, "observations": observed}
         cover_ids = list(dict.fromkeys([*main_ids, *peak_ids, *([recent_top] if recent_top else [])]))
         review = {"comparison": pair, "covers": collect_covers(posts, {"post_ids": cover_ids}, output)}
+        watch_ids = main_ids or [p["post_id"] for p in posts if p["within_30_days"]][:2]
+        if watch_ids:
+            import asyncio
+
+            existing = receipt.get("watch_page_details", {})
+            observations = receipt["watch_playback"] = {pid: existing[pid] for pid in watch_ids
+                                                         if pid in existing and "frames" in existing[pid]}
+            remaining = [pid for pid in watch_ids if pid not in existing or
+                         (existing[pid].get("verified") and pid not in observations)]
+            if remaining:
+                try:
+                    asyncio.run(read_video_pages(remaining, target_id, observations, output=output, frame_ids=remaining))
+                except ImportError:
+                    receipt["watch_playback_error"] = "原片画格需 Playwright 与 Chrome"
+            media_details = {row["bvid"]: row for row, _ in details}
+            targets = list(embed_targets(
+                [p for p in posts if p["post_id"] in watch_ids and (
+                    not observations.get(p["post_id"], {}).get("frames")
+                    or not media_details[p["post_id"]].get("pages"))],
+                observations,
+            ))
+            missing_playback = [p for p in targets if not observations[p["post_id"]].get("frames")]
+            if missing_playback:
+                try:
+                    asyncio.run(read_embedded_players(missing_playback, output, observations))
+                except (ImportError, OSError) as exc:
+                    receipt["watch_embed_error"] = type(exc).__name__
+            review["frames"] = [frame for page in observations.values()
+                                for frame in (page.get("frames") or page.get("official_embed", {}).get("frames", []))]
         (output / "自动复核.json").write_text(json.dumps(review, ensure_ascii=False, indent=2))
         (output / "公开采集回执.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
-        if len(main_ids) == 2:
-            collect_readings(public_get, details, main_ids, output)
+        if watch_ids:
+            verified_parts = {pid: page["verified_part"] for pid, page in observations.items()
+                              if "verified_part" in page}
+            readings = collect_readings(public_get, details, watch_ids, output, verified_parts=verified_parts)
+            receipt["original_reading"] = {
+                pid: {"segments": len(reading.get("segments", [])),
+                      **{key: reading[key] for key in ("cid", "duration_seconds", "kind", "status") if key in reading}}
+                for pid, reading in readings.items()
+            }
         receipt.update(verified_ids=[p["post_id"] for p in posts], sample_comments=len(comments),
                        sortable_works=sum(p["views"] is not None for p in posts), date_unknown=0)
     else:

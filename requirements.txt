@@ -1,0 +1,11 @@
+# HTML, Word and public YouTube page parsing
+beautifulsoup4
+markdown-it-py
+python-docx
+Pillow
+
+# Browser-backed public collectors
+playwright
+
+# PCM decoding fallback used by Bilibili audio evidence
+numpy

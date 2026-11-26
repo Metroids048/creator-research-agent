@@ -1,6 +1,7 @@
 """Read timestamped text from a public Bilibili player's captions or original audio."""
 
 from hashlib import sha256
+from importlib.util import find_spec
 import json
 from pathlib import Path
 import re
@@ -48,9 +49,11 @@ def audio_track(public_get, row, destination):
     urls = list(dict.fromkeys([track.get("baseUrl"), *(track.get("backupUrl") or [])]))
     urls = [u for u in urls if u and urlsplit(u).scheme == "https"
             and (urlsplit(u).hostname or "").endswith((".bilivideo.com", ".bilivideo.cn"))]
-    command = ["curl", "--disable", "--noproxy", "*", "--proxy", "", "--interface", "if!en0",
+    command = ["curl", "--disable", "--noproxy", "*", "--proxy", "",
                "--proto", "=https", "--silent", "--show-error", "--fail", "--globoff", "-A", "Mozilla/5.0",
                "-H", "Referer: https://www.bilibili.com/", "--connect-timeout", "7"]
+    if sys.platform == "darwin":
+        command.extend(("--interface", "if!en0"))
     for url in urls[:4]:
         probe = subprocess.run([*command, "--max-time", "12", "--max-filesize", "2048", "--range", "0-2047",
                                 "-D", "-", "-o", "/dev/null", url], capture_output=True, text=True)
@@ -61,52 +64,126 @@ def audio_track(public_get, row, destination):
         download = subprocess.run([*command, "--max-time", "165", "--max-filesize", str(length),
                                    "--range", f"0-{length-1}", "-o", str(destination), url], capture_output=True)
         if download.returncode or not destination.is_file() or destination.stat().st_size != length:
-            raise ValueError("音轨直连下载未达到播放器确认的字节数")
+            destination.unlink(missing_ok=True)
+            continue
         with destination.open("rb") as handle:
-            if handle.read(8)[4:] != b"ftyp":
-                raise ValueError("音轨内容与播放器格式不符")
+            valid_audio = handle.read(8)[4:] == b"ftyp"
+        if not valid_audio:
+            destination.unlink()
+            continue
         digest = sha256(destination.read_bytes()).hexdigest()
         return {"kind": "公开正片音轨转写", "source": source, "bytes": length, "sha256": digest,
                 "cdn": urlsplit(url).hostname, "basis": "平台未返回公开字幕，使用原音轨本地识别；专名和数字需复听"}
     raise ValueError("公开音轨 HTTPS 直连未返回可验证的长度")
 
 
-def collect_readings(public_get, details, ids, output):
-    readings = {}
+def transcription_command():
+    if find_spec("faster_whisper"):
+        return [sys.executable, __file__]
+    if sys.platform == "darwin" and shutil.which("uv"):
+        return ["uv", "run", "--offline", "--no-project", "--with", "faster-whisper==1.2.1",
+                "--with", "ctranslate2==4.9.0", "--python", "3.10", "python", __file__]
+    return []
+
+
+def transcribe_audio(engine, audio):
+    options = {"language": "zh", "beam_size": 1, "batch_size": 8,
+               "vad_parameters": {"min_silence_duration_ms": 500}}
+    try:
+        segments, _ = engine.transcribe(str(audio), **options)
+    except TypeError as exc:
+        if "unexpected keyword argument 'metadata_errors'" not in str(exc) or not shutil.which("ffmpeg"):
+            raise
+        import numpy as np
+
+        rate = engine.model.feature_extractor.sampling_rate
+        # Keep memory bounded when decoding long originals on the sandbox.
+        rows = []
+        offset = 0
+        with subprocess.Popen(
+            ["ffmpeg", "-nostdin", "-v", "error", "-i", str(audio), "-map", "0:a:0",
+             "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"],
+            stdout=subprocess.PIPE,
+        ) as decoder:
+            try:
+                while block := decoder.stdout.read(rate * 2 * 240):
+                    samples = np.frombuffer(block, dtype="<i2").astype(np.float32) / 32768
+                    segments, _ = engine.transcribe(samples, **{**options, "batch_size": 4})
+                    rows.extend(transcript_rows(segments, offset / rate))
+                    offset += len(samples)
+                if decoder.wait():
+                    raise subprocess.CalledProcessError(decoder.returncode, "ffmpeg")
+            finally:
+                if decoder.poll() is None:
+                    decoder.kill()
+        return rows
+    return transcript_rows(segments)
+
+
+def transcript_rows(segments, offset=0):
+    return [{"start": round(offset + s.start, 2), "end": round(offset + s.end, 2), "text": s.text.strip()}
+            for s in segments if s.text.strip() and s.avg_logprob >= -1.1]
+
+
+def collect_readings(public_get, details, ids, output, *, verified_parts=None):
+    readings = {pid: {"status": "未取得可绑定的原作详情"} for pid in ids}
+    verified_parts = verified_parts or {}
+    worker = transcription_command()
     with TemporaryDirectory(prefix="bili-original-") as folder:
         pending = []
         for row, _ in details:
             pid = row["bvid"]
-            if pid not in ids or len(row.get("pages", [])) != 1 or not 0 < row["duration"] <= 3600:
+            if pid not in readings:
                 continue
+            pages = row.get("pages") or []
+            part = verified_parts.get(pid, {})
+            duration = row.get("duration")
+            cid = (pages[0].get("cid") if len(pages) == 1 else
+                   part.get("cid") if not pages and part.get("page") == 1 and part.get("duration") == duration
+                   else None)
+            if type(cid) is not int or cid <= 0 or (row.get("cid") and row["cid"] != cid):
+                readings[pid] = {"status": "缺少与原作一致的单分 P 稿件"}
+                continue
+            if type(duration) is not int or not 0 < duration <= 3600:
+                readings[pid] = {"status": "原作时长超出本次自动核读范围", "cid": cid}
+                continue
+            row = {**row, "cid": cid}
+            identity = {"cid": cid, "duration_seconds": duration}
             if reading := captions(public_get, row):
-                readings[pid] = reading
+                readings[pid] = {**identity, **reading}
                 continue
             audio = Path(folder) / f"{pid}.m4a"
-            if not shutil.which("uv") or sys.platform != "darwin":
-                readings[pid] = {"status": "本机暂无公开字幕或可用的直连音轨转写环境"}
+            if not worker or not shutil.which("curl"):
+                readings[pid] = {**identity, "status": "没有可用公开字幕或本地转写依赖"}
                 continue
             try:
                 reading = audio_track(public_get, row, audio)
                 pending.append(audio)
-                readings[pid] = reading
+                readings[pid] = {**identity, **reading}
             except (OSError, ValueError, KeyError, TypeError) as exc:
-                readings[pid] = {"status": str(exc)}
+                readings[pid] = {**identity, "status": str(exc)}
         if pending:
             try:
-                worker = ["uv", "run", "--offline", "--no-project", "--with", "faster-whisper==1.2.1",
-                          "--with", "ctranslate2==4.9.0", "--python", "3.10", "python", __file__]
-                result = subprocess.run([*worker, *map(str, pending)], capture_output=True, text=True, timeout=600)
-                for audio in pending:
-                    transcript = audio.with_suffix(".json")
-                    if transcript.is_file():
-                        readings[audio.stem]["segments"] = json.loads(transcript.read_text())
-                    else:
-                        readings[audio.stem]["status"] = f"本地转写未返回（退出码 {result.returncode}）"
-            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-                for audio in pending:
-                    readings[audio.stem]["status"] = type(exc).__name__
-    (output / READINGS_FILE).write_text(json.dumps(readings, ensure_ascii=False, indent=2) + "\n")
+                audio_seconds = sum(readings[audio.stem]["duration_seconds"] for audio in pending)
+                # Decode audio sequentially in one worker, including multiple long originals.
+                result = subprocess.run([*worker, *map(str, pending)], capture_output=True, text=True,
+                                        timeout=max(600, 120 + audio_seconds // 2))
+                status = f"本地转写未返回（退出码 {result.returncode}）"
+                errors = dict(re.findall(r"(?m)^(BV[\w]+) ([A-Za-z]+(?:Error|Expired))$", result.stderr))
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                status = f"本地转写未完成（{type(exc).__name__}）"
+                errors = {}
+            for audio in pending:
+                transcript = audio.with_suffix(".json")
+                try:
+                    segments = json.loads(transcript.read_text(encoding="utf-8")) if transcript.is_file() else []
+                except (OSError, ValueError):
+                    segments = []
+                if segments:
+                    readings[audio.stem]["segments"] = segments
+                else:
+                    readings[audio.stem]["status"] = f"{status} · {errors[audio.stem]}" if audio.stem in errors else status
+    (output / READINGS_FILE).write_text(json.dumps(readings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return readings
 
 
@@ -123,10 +200,16 @@ if __name__ == "__main__":
 
     engine = BatchedInferencePipeline(WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=8,
                                                   local_files_only=True))
+    failed = False
     for argument in sys.argv[1:]:
         audio = Path(argument)
-        segments, _ = engine.transcribe(str(audio), language="zh", beam_size=1, batch_size=8,
-                                        vad_parameters={"min_silence_duration_ms": 500})
-        rows = [{"start": round(s.start, 2), "end": round(s.end, 2), "text": s.text.strip()}
-                for s in segments if s.text.strip() and s.avg_logprob >= -1.1]
-        audio.with_suffix(".json").write_text(json.dumps(rows, ensure_ascii=False))
+        try:
+            rows = transcribe_audio(engine, audio)
+        except (TypeError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            print(audio.stem, type(exc).__name__, file=sys.stderr)
+            failed = True
+            continue
+        temporary = audio.with_suffix(".json.part")
+        temporary.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(audio.with_suffix(".json"))
+    sys.exit(int(failed))

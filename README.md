@@ -2,7 +2,7 @@
 
 输入一个公开创作者主页和你想弄清楚的问题，生成一篇可追溯到原作的中文报告。适合研究同行选题、频道栏目、代表作和同题作品的表现差异，也可以让报告根据现有素材给出一个可试拍的小样。
 
-报告会结合可核的作品、指标快照和评论写作。比较会注明样本时间、分母和数据覆盖，有来源的封面与秒点会放在对应作品旁。支持导出一份可离线阅读的 HTML，导出时可把已核配图嵌入同一文件。
+报告会结合可核的作品、指标快照和评论写作。比较会注明样本时间、分母和数据覆盖，有来源的封面与秒点会放在对应作品旁。支持从同一稿件导出离线 HTML 和 Word。HTML 可内嵌已核配图，Word 便于继续编辑。
 
 ## 安装
 
@@ -11,15 +11,11 @@
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install beautifulsoup4 markdown-it-py
+python -m pip install -r requirements.txt
 python agent.py --help
 ```
 
-抖音公开主页采集需要 Playwright 和 Google Chrome，B 站普通投稿页的浏览器补采也使用它们。YouTube 公开主页采集和本地材料导入无需 Playwright。
-
-```bash
-python -m pip install playwright
-```
+抖音公开主页采集和 B 站浏览器补采使用 Playwright 和 Google Chrome。可通过 `CREATOR_CHROMIUM` 指定兼容的 Chromium 路径。YouTube 公开主页采集和本地材料导入可以独立运行。
 
 ## 从公开主页出报告
 
@@ -33,10 +29,11 @@ python agent.py report \
   --output ./runs/creator-case
 
 python agent.py export ./runs/creator-case/报告.md \
-  --output ./runs/creator-case.html
+  --output ./runs/creator-case.html \
+  --word-output ./runs/creator-case.docx
 ```
 
-在 `report` 命令中加 `--collect-only` 可先查看取数回执，再决定是否成稿。B 站、抖音和 YouTube 支持从公开主页发起采集。X 和 Instagram 可使用本地已核作品、评论或公开正文。平台响应和匿名可见范围会影响数据覆盖，程序会把未取得的证据写入回执。
+在 `report` 命令中加 `--collect-only` 可先查看取数回执，再决定是否成稿。B 站、抖音、YouTube、X 和 Instagram 均可从公开主页发起。X 和 Instagram 也可导入已核资料。平台当时的匿名可见范围会影响作品、评论和指标覆盖，采集回执记录本次实际取得的范围。
 
 ## 从手头材料出报告
 
@@ -55,10 +52,10 @@ python agent.py report ./inputs \
 
 - `报告.md` 是通过本次保存检查的成稿。
 - `依据/` 保存本次数据对照、覆盖说明、模型输入和验收回执。
-- `export` 读取已保存的报告及相邻回执，生成可单文件打开的 HTML。
+- `export` 读取已保存的报告及相邻回执，生成可单文件打开的 HTML。`--word-output` 同时保存 Word。
 
 ```bash
 python -m unittest discover -s tests
 ```
 
-仓库包含 CLI、采集与证据整理、成稿检查、HTML 导出、提示词和测试。`已核来源/链接索引.json` 初始为空，运行生成的材料留在本地。项目代码采用 [MIT License](LICENSE)。
+仓库包含 CLI、采集与证据整理、成稿检查、HTML 和 Word 导出、提示词、测试及 `openagent/` 中的宿主适配源码。适配器使用宿主的 OpenClaw 运行时，可用 `CREATOR_OPENCLAW_RUNTIME` 指定配套目录。仓库默认入口为 CLI。`已核来源/链接索引.json` 初始为空，运行生成的材料留在本地。项目代码采用 [MIT License](LICENSE)。

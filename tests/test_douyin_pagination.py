@@ -100,6 +100,7 @@ class DouyinPaginationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([p["new_ids"] for p in receipt["pages"]], [23, 0])
         self.assertEqual(receipt["author_effective_pages"], 1)
         self.assertIn("无有效列表", receipt["pages"][1]["stop"])
+        self.assertIn("无有效列表", receipt["pages"][1]["stop"])
 
     async def test_tail_reconciles_with_profile_count(self):
         row = {"aweme_id": "123", "author": {"sec_uid": "creator"}, "create_time": 1794139200}

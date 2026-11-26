@@ -23,9 +23,12 @@ import xml.etree.ElementTree as ET
 from diagnosis import SINGLE_TEMPLATE_NAME
 from creator_workflow import DISTILL_TEMPLATE_NAME
 from creator_workflow import RESEARCH_TEMPLATE_NAME
+from creator_workflow import public_comment_url
 import posting_series
 import post_timeline
 import youtube_public
+import instagram_public
+import x_public
 
 ANSWER_PROMPT = "08-十项报告与用户答复.md"
 
@@ -199,6 +202,34 @@ def metric_value(raw):
     if re.fullmatch(r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)", value):
         return int(value.replace(",", ""))
     return None
+
+
+def collection_counts(folder, intake):
+    from creator_workflow import observed_date, window_date
+
+    posts = load_posts(folder)
+    own = {key: post for key, post in posts.items()
+           if key[:2] == (intake["platform"], intake["target"]) and post.get("url")}
+    originals = {key: post for key, post in own.items()
+                 if (post.get("is_repost") or "").lower() not in {"true", "1"}}
+    window = intake.get("requested_window") or intake.get("window")
+    local_dates = [observed_date(window_date(post.get("published_at"),
+                                            intake.get("requested_timezone", "Asia/Shanghai")))
+                   for post in originals.values()]
+    comments, _ = load_comments(folder, posts)
+    return {
+        "verified_originals": len(originals),
+        "repost_rows": len(own) - len(originals),
+        "originals_with_numeric_views": sum(metric_value(post.get("views")) is not None
+                                            for post in originals.values()),
+        "originals_without_verified_date": local_dates.count(None),
+        "originals_in_window": sum(bool(day and window[0] <= day.isoformat() <= window[1]) for day in local_dates)
+        if window else None,
+        "linked_comment_samples": sum((c["platform"], c["account_id"], c["post_id"]) in originals
+                                      for c in comments),
+        "homepage_count": intake.get("profile_post_count"),
+        "window_complete": intake.get("window_complete") is True,
+    }
 
 
 def summarize(posts, comments):
@@ -401,7 +432,10 @@ def project_report_evidence(evidence, *, reader_workflow=False, verified_scope=F
         "comments": [
             {**{key: comment[key] for key in comment_fields if comment.get(key) not in (None, "")},
              **({"post_url": post_urls[comment["post_evidence_id"]]}
-                if comment["post_evidence_id"] in post_urls else {})}
+                if comment["post_evidence_id"] in post_urls else {}),
+             **({"comment_url": public_comment_url(comment["platform"], post_urls[comment["post_evidence_id"]],
+                                                  comment["comment_id"])}
+                if comment.get("platform") == "YouTube" and comment["post_evidence_id"] in post_urls else {})}
             for comment in evidence["comments"]
         ],
     }, ensure_ascii=False, indent=2)
@@ -547,7 +581,26 @@ def report_sources(folder, review, materials):
     return {name: sha256(path.read_bytes()).hexdigest() for name, path in paths.items()}
 
 
+def revision_prompt(base_prompt, first_attempt, raw):
+    moment_guidance = ""
+    if any("moment_url" in finding for finding in first_attempt.get("diagnostics", [])):
+        moment_guidance = (
+            "若诊断含 moment_url，把带秒点链接改成原作主链接；如需提供秒点跳转，只能完整另行照录 verified_moment_rows。"
+            "verified_moment_rows 为空时省略该跳转。已核的说法按公开材料归给原音或画格。"
+        )
+    return (
+        base_prompt + "\n\n以下是同一份报告的首稿和校验结果。沿用上面的原请求与冻结证据，仅修订正文。"
+        "请逐项纠正，保留正确内容和原作细读。对应数字由程序放在原位。"
+        "若诊断含 required_source_anchors，给已核资料补上同一行对应原作，或把出处移到已引用该作的解释句。"
+        "锚点为附录节名时只允许放在该节。诊断中没有已核锚点的外部链接直接删除。"
+        + moment_guidance + "输出完整 Markdown，保留原有的统计占位，省略过程说明。\n\n"
+        + json.dumps(first_attempt, ensure_ascii=False) + "\n\n<待修正文>\n"
+        + raw + "\n</待修正文>"
+    )
+
+
 def report(args):
+    import bilibili_browser
     import bilibili_media
     import bilibili_public
     import diagnosis
@@ -559,8 +612,13 @@ def report(args):
     reader_first = getattr(args, "reader_first", False)
     resume_draft = getattr(args, "resume_draft", None)
     resume_collection = getattr(args, "resume_collection", None)
+    revise_report = getattr(args, "revise_report", None)
+    revision_request = (getattr(args, "revision", None) or "").strip()
+    writer = getattr(args, "writer", "codex")
+    if writer == "openclaw":
+        import openagent_writer
     default_task = not args.question
-    if resume_draft and (not distill or not args.folder or args.live or args.collect_only
+    if resume_draft and (not distill or not (args.folder or revise_report) or args.live or args.collect_only
                          or args.discovery or args.dtk_page or args.douyin_index):
         raise ValueError("--resume-draft 需要沿用原次的冻结作品目录、账号、问题及补充材料。")
     if reader_first and (not distill or not args.folder or args.live or args.collect_only
@@ -577,13 +635,55 @@ def report(args):
     skill_text = skill.read_text(encoding="utf-8")
     signature_sources = (Path(__file__), Path(creator_workflow.__file__),
                          Path(diagnosis.__file__), Path(bilibili_public.__file__), Path(bilibili_media.__file__),
+                         Path(bilibili_browser.__file__),
                          Path(douyin_public.__file__),
-                         Path(posting_series.__file__), Path(post_timeline.__file__), Path(youtube_public.__file__))
+                         Path(posting_series.__file__), Path(post_timeline.__file__), Path(youtube_public.__file__),
+                         Path(x_public.__file__), Path(instagram_public.__file__))
     code_hashes = {path.name: sha256(path.read_bytes()).hexdigest() for path in signature_sources}
     peer_format = reference_format_requested(args.question)
     directory = args.output.resolve()
     source_hashes = None
     recovered_collection = None
+    scope = creator_workflow.explicit_scope(args)
+    report_revision = None
+    if bool(revise_report) != bool(revision_request):
+        raise ValueError("改稿需要原报告目录和单独的修订要求。")
+    if revise_report:
+        if (not distill or args.folder or args.live or args.collect_only or args.discovery
+                or args.dtk_page or args.douyin_index or args.review or args.material
+                or resume_collection or reader_first):
+            raise ValueError("现有报告改稿沿用原账号、原问题和原材料。")
+        previous = revise_report.resolve()
+        previous_packet = previous / "依据"
+        old_receipt = json.loads((previous_packet / "回执.json").read_text(encoding="utf-8"))
+        old_intake = old_receipt["intake"]
+        old_sources = old_receipt.get("source_files_sha256")
+        old_report = (previous / "报告.md").read_bytes()
+        old_digest = sha256(old_report).hexdigest()
+        old_scope = {key: old_intake[key] for key in ("requested_work", "requested_window", "requested_timezone")
+                     if key in old_intake}
+        niche = args.niche if (args.niche or "").strip() else creator_workflow.DEFAULT_CASE_NICHE
+        if (not old_sources or old_receipt.get("template_issues") or not old_receipt.get("matches_native_final")
+                or old_receipt["report_sha256"] != old_digest or args.account != old_intake["account_url"]
+                or old_intake["niche"] != niche or scope != old_scope
+                or old_receipt["question_sha256"] != sha256(args.question.encode()).hexdigest()):
+            raise ValueError("原成稿未获正式保存，或改稿请求改变了原账号、问题或范围。")
+        native_digest = old_receipt.get("native_report_sha256")
+        previous_native = (previous_packet / "原生成稿.md").read_bytes() if native_digest else old_report
+        if sha256(previous_native).hexdigest() != (native_digest or old_digest):
+            raise ValueError("原生成稿与正式保存回执的摘要不同。")
+        args.folder = Path(old_intake["source_dir"])
+        args.material = [Path(name.removeprefix("material:")) for name in old_sources if name.startswith("material:")]
+        review_source = next((Path(name.removeprefix("review:")) for name in old_sources if name.startswith("review:")), None)
+        if review_source and review_source != args.folder / "自动复核.json":
+            args.review = review_source
+        report_revision = {"directory": str(previous), "report_sha256": old_digest, "request": revision_request}
+        if resume_draft:
+            recovery_receipt = json.loads((resume_draft / "依据/回执.json").read_text(encoding="utf-8"))
+            if (recovery_receipt.get("requested_revision") != report_revision
+                    or recovery_receipt.get("source_files_sha256") != old_sources
+                    or recovery_receipt.get("question_sha256") != old_receipt["question_sha256"]):
+                raise ValueError("恢复改稿的父版、修订要求、原问题或冻结材料与原回执不一致。")
     if resume_collection:
         if (not distill or args.folder or args.live or args.collect_only or args.discovery
                 or args.dtk_page or args.douyin_index or args.review or args.material or resume_draft):
@@ -594,14 +694,23 @@ def report(args):
         old_source = previous / "采集"
         collected_request = json.loads((old_source / "公开采集回执.json").read_text(encoding="utf-8"))["input"]
         requested_niche = args.niche if (args.niche or "").strip() else creator_workflow.DEFAULT_CASE_NICHE
-        if (old_intake.get("route") != "bilibili_public" or old_intake.get("discovery")
+        old_route = old_intake.get("route")
+        reusable = old_receipt.get("template_issues") or (
+            old_route == "youtube_public" and (previous / "报告.md").is_file()
+            and sha256((previous / "报告.md").read_bytes()).hexdigest() == old_receipt.get("report_sha256")
+        )
+        if (old_route not in {"bilibili_public", "youtube_public"} or old_intake.get("discovery")
                 or old_intake["account_url"] != args.account or collected_request.get("niche") != requested_niche
+                or scope != {k: old_intake[k] for k in ("requested_work", "requested_window", "requested_timezone")
+                             if k in old_intake}
                 or old_receipt["question_sha256"] != sha256(args.question.encode()).hexdigest()
-                or not old_receipt.get("matches_native_final") or not old_receipt.get("template_issues")):
-            raise ValueError("原运行不是同一请求的公开采集，或没有已结束且被拦的原稿。")
+                or not old_receipt.get("matches_native_final") or not reusable):
+            raise ValueError("原运行不是同一请求的公开采集，或缺少可核对的完整模型回包。")
         args.folder = old_source
+        if old_route == "youtube_public":
+            args.material = [old_source / "公开补证.md"]
         recovered_collection = str(previous)
-    if (getattr(args, "live", False) or getattr(args, "collect_only", False)
+    if (scope or getattr(args, "live", False) or getattr(args, "collect_only", False)
             or getattr(args, "dtk_page", []) or getattr(args, "douyin_index", None)) and not workflow:
         raise ValueError("单博主取数需要指定 --account。")
     if workflow:
@@ -610,6 +719,11 @@ def report(args):
                                               or args.dtk_page or args.douyin_index)):
             source_hashes = report_sources(args.folder, args.review, args.material)
         resume_route = None
+        if report_revision:
+            if source_hashes != old_sources:
+                raise ValueError("原报告所用冻结来源已变化，不能沿用该次材料改稿。")
+            old_route = old_intake["route"]
+            resume_route = "evidence_import" if old_route == "bilibili_public_replay" else old_route
         if recovered_collection:
             if source_hashes != old_receipt.get("source_files_sha256"):
                 raise ValueError("恢复的公开采集与原回执中的文件摘要不同。")
@@ -624,6 +738,9 @@ def report(args):
                         raise ValueError("恢复草稿的公开采集来源与原次回执不同。")
                     resume_route = previous_route
         intake = creator_workflow.start(args, ROOT, source_key, load_files, resume_route=resume_route)
+        if report_revision and any(intake.get(key) != old_intake.get(key) for key in
+                                   ("route", "target", "window", "catalog_window", "window_complete")):
+            raise ValueError("原报告取数路线、账号 ID 或取数窗无法按原回执恢复。")
         intake["question"] = args.question
         intake["question_mode"] = "default" if default_task else "explicit"
         if not distill:
@@ -631,14 +748,33 @@ def report(args):
                 ("**默认任务** " if default_task else "**本次任务** ") + " ".join(args.question.split())
             )
         if intake["route"] in {"host_discovery_needed", "public_collection_failed"}:
-            creator_workflow.save(directory / "取数回执.json", {**intake, "status": "待补取数"})
+            creator_workflow.save(directory / "取数回执.json", {**intake, "status": "待补取数",
+                                                               "collection_counts": None})
             (directory / "数据缺口.md").write_text(
                 f"# {intake['platform']} 博主分析 · 待补取数\n\n"
                 f"本次未取得可绑定到[目标主页]({args.account})的作品和评论证据。\n\n"
                 f"可用来源：{intake['authorized_source']}。\n", encoding="utf-8")
             raise ValueError(f"本次没有可供诊断的作品证据，见 {directory / '数据缺口.md'}")
+        if requested := intake.get("requested_work"):
+            posts = load_posts(args.folder)
+            own = [post for post in posts.values() if post["platform"] == intake["platform"]
+                   and post["account_id"] == intake["target"] and post.get("url")
+                   and str(post.get("is_repost", "")).lower() not in {"true", "1"}
+                   and creator_workflow.work_key(post["url"], source_key)
+                   == creator_workflow.work_key(requested, source_key)]
+            if len(own) != 1:
+                intake["source_error"] = "已核资料无法把所给作品唯一归到该主页。请核对原作或提供可读取的原片。"
+                creator_workflow.save(directory / "取数回执.json", {**intake, "status": "待补取数"})
+                (directory / "数据缺口.md").write_text(intake["source_error"] + "\n", encoding="utf-8")
+                raise ValueError(intake["source_error"])
+            intake["verified_requested_work"] = own[0]["url"]
+        collection_mode = ("reused" if report_revision or recovered_collection or resume_draft else
+                           "import" if intake["route"] in {"indexed_evidence", "evidence_import", "bilibili_public_replay"}
+                           else "live")
+        creator_workflow.save(directory / "取数回执.json", {**intake, "implementation_sha256": code_hashes,
+                                                           "collection_mode": collection_mode,
+                                                           "collection_counts": collection_counts(args.folder, intake)})
         if getattr(args, "collect_only", False):
-            creator_workflow.save(directory / "取数回执.json", {**intake, "implementation_sha256": code_hashes})
             print(f"{intake['route']} · {intake['coverage']} · {args.folder}")
             return
     else:
@@ -661,7 +797,8 @@ def report(args):
     if distill and source_hashes is None:
         source_hashes = report_sources(args.folder, args.review, args.material)
     verified = [path.read_text(encoding="utf-8") for path in args.material]
-    cli = subprocess.check_output(["codex", "--version"], text=True).strip()
+    cli = (openagent_writer.version() if writer == "openclaw" else
+           subprocess.check_output(["codex", "--version"], text=True).strip())
     packet = directory / "依据"
     prepare(argparse.Namespace(**{**vars(args), "output": packet}))
     if decision and decision.get("asset"):
@@ -670,6 +807,13 @@ def report(args):
         (packet / "链接匹配.json").write_text(json.dumps(intake, ensure_ascii=False, indent=2), encoding="utf-8")
     ledger = (packet / "证据册.json").read_text(encoding="utf-8")
     record = json.loads(ledger)
+    if workflow and (window := intake.get("requested_window")):
+        for post in record["posts"]:
+            published = creator_workflow.window_date(post.get("published_at"), intake["requested_timezone"])
+            post["within_30_days"] = (str(window[0] <= published <= window[1]).lower() if published else "")
+        intake["in_window_count"] = sum(post["account_id"] == intake["target"]
+                                        and post["platform"] == intake["platform"] and window_status(post) == "inside"
+                                        for post in record["posts"])
     report_record = record
     if distill:
         target_posts = [p for p in record["posts"]
@@ -684,16 +828,44 @@ def report(args):
                 if decision or peer_format or account_diagnosis or single_creator else ledger)
     if decision or peer_format or account_diagnosis or single_creator:
         (packet / "报告证据.json").write_text(evidence, encoding="utf-8")
+    previous_prompt = None
+    recovered_revision_prompt = None
+    if writer == "openclaw" and resume_draft:
+        previous_packet = resume_draft / "依据"
+        previous_prompt = (previous_packet / "实际发送.md").read_text(encoding="utf-8")
+        first = previous_packet / "首稿"
+        if first.is_dir():
+            initial = json.loads((first / "校验.json").read_text(encoding="utf-8"))
+            initial_prompt = (first / "实际发送.md").read_text(encoding="utf-8")
+            initial_draft = (first / "成稿候选.md").read_bytes()
+            initial_response = (first / "模型回包.json").read_bytes()
+            if (sha256(initial_draft).hexdigest() != initial["report_sha256"]
+                    or sha256(initial_response).hexdigest() != initial["response_sha256"]
+                    or previous_prompt != revision_prompt(
+                        initial_prompt, initial, openagent_writer.markdown_answer(initial_draft.decode("utf-8")))):
+                raise ValueError("恢复的修订请求与首稿、回执或模型输入不一致。")
+            recovered_revision_prompt = previous_prompt
+            previous_prompt = initial_prompt
+    writer_evidence = evidence
+    if (writer == "openclaw" and distill
+            and intake["route"] in {"bilibili_public", "bilibili_public_replay"}
+            and (previous_prompt is None or f"<证据册>\n{evidence}\n</证据册>" not in previous_prompt)):
+        # The per-section material already carries verified comment excerpts and links.
+        # Keep all comments in the saved evidence and the verifier.
+        writer_evidence = project_report_evidence(
+            {**report_record, "comments": []}, reader_workflow=workflow, verified_scope=True)
     (packet / "数据对照.md").write_text(data, encoding="utf-8")
     materials = [
         ("用户本次提问", args.question),
+        *([("本次指定的作品及时间窗", json.dumps({**scope, "verified_requested_work": intake.get("verified_requested_work"),
+              "window_complete": intake.get("window_complete")}, ensure_ascii=False))] if scope else []),
         *(("已核实的补充材料", content) for content in verified),
         ("账号研究规范", skill_text),
         *([] if distill else [
             ("已导入的覆盖", (packet / "覆盖.md").read_text(encoding="utf-8")),
             ("可复算的数据对照", data),
         ]),
-        ("证据册", evidence),
+        ("证据册", writer_evidence),
     ]
     if single_creator:
         materials.insert(1, ("本次博主案例与爆点写法" if distill else "本次单博主固定成稿模板", fixed_template))
@@ -821,6 +993,7 @@ def report(args):
             writing_intake.pop("year_reference_ids", None)
             writing_intake.pop("archive", None)
             writing_intake.pop("original_readings", None)
+            writing_intake.pop("original_coverage", None)
             writing_basis = {key: value for key, value in workflow_basis.items() if key not in {
                 "label", "status", "gaps", "breakthrough_floor", "breakthrough_floor_basis",
                 "input_line", "task_line", "minimum_topic_ideas", "platform_post_links", "platform_post_owners",
@@ -951,7 +1124,125 @@ def report(args):
         + decision_prompt
         + "\n\n".join(f"<{label}>\n{content}\n</{label}>" for label, content in materials)
     )
+    if writer == "openclaw" and distill:
+        original_prompt = prompt
+        headings = " → ".join(creator_workflow.CASE_SECTIONS)
+        archive_scope = (
+            "附录只写 [[已核范围]]。" if workflow_basis.get("archive") else
+            "在附录逐行原样保留 required_rows 的样本与作品清单，再以可点击链接写清数据范围。"
+        )
+        prompt += (
+            "\n\n本次成稿按下面顺序检查。只输出 Markdown 正文，首字符为 #，不要 JSON 或代码围栏。"
+            "一个一级标题，接一段账号与内容介绍和一行「先看这篇」的代表作链接。"
+            f"二级标题逐字采用这九项并保持顺序：{headings}。"
+            "发生了什么须写至少两件已核原作，有对应材料时另起一行写 [[已核转折数据]]。"
+            "为什么能爆的第一行仅写 [[已核爆点]]，再逐件比较同题原作，保留材料提供的原作链接、证据行与必要的表。"
+            + ("已核账号资源行由程序放进对应章节。" if workflow_basis.get("scoped_format_pair")
+               else "把已核账号资源行放进对应章节。")
+            + "带走这三步使用 1.、2.、3. 三条。"
+            + archive_scope + "只写本次能核实的内容。"
+        )
+        if previous_prompt == original_prompt:
+            prompt = original_prompt
+        elif previous_prompt != prompt:
+            work_links = list(dict.fromkeys((*workflow_basis["analysis_comparison_links"],
+                                             *workflow_basis.get("same_topic_reading", ()))))
+            groups = workflow_basis.get("catalog", {}).get("channels", ())[:3]
+            prompt += (
+                "\n\n以这段交稿要求为准。标题和正文由你写，所有统计表、用于取证的图片和画格以及附录由程序装入。"
+                "不要自行写表格、观测数量、作品热度数字、收入、秒点链接或图像链接。"
+                "不要引用自己知道的网址。原作只使用本次材料原链，外部资料只用逐字照录的已核账号来源行。"
+                "只写『本次未取得可引用的评论正文』之类的覆盖说明，不能把未采到评论宣传为原站评论为零。"
+                "『先看这篇』使用代表作的原始网址，代表作未确定时用一条已核且最贴合提问的原作。"
+                "『为什么能爆』第一段只写 [[已核爆点]]，空一行后再分析。"
+                "下面提供比较原作时，每一条独立写明它和代表作的差别，并把该原作的链接写在同一段。"
+                "没有取得的目标作品直接交代缺口，不用别的作品冒充。"
+                "只有标题或简介时说明出处，只有游客预览画格时不推断完整情节或观众留存。"
+                "『附录』下只写 [[已核范围]]。经营依据不足时只陈述公开可见入口。"
+            )
+            if work_links:
+                prompt += "\n本次须在同一节逐条解释的原作：\n" + "\n".join(work_links)
+            if intake["platform"] == "YouTube" and intake.get("catalog_window") != intake.get("window"):
+                prompt += (
+                    "\n按研究窗介绍近期作品，历史目录仅用于背景。两条近期作品素材齐备时，把它们作为『先看这篇』和对照。"
+                    "只有官网逐字稿时，用其中具体讲了什么和如何解释来比较，引用文字来源要和对应视频原链出现在同一段。"
+                    "按文字摘录能核到的位置描述，不从未出现的内容断言整条片有没有新装置。"
+                    "观看次数只反映取数时的累计表现，不能断言观众偏好、因果或整条频道的规律。"
+                    "试拍选题先写能实际验证的问题和对照条件，未经证实的工程原因作为待证假设。"
+                    "说明观察来自作者文字，省略无法核实的机位、镜头顺序、画面、秒点和观众动机。"
+                    "对于主页使用输入中的完整原链接。账号经营、增长来源和其他渠道的引用由程序加入对应小节。"
+                    "正文引用网址只保留本次输入的原作、对应作者逐字稿和主页。省略材料未核实的商店、账号子页或其他网址。"
+                    "正文明确回应用户的拍摄问题，写可试拍的一条题、开场问题、演示过程和如何检验解释是否清楚。"
+                )
+            if workflow_basis.get("scoped_format_pair"):
+                prompt += (
+                    "\n程序会在『发生了什么』放入完整的已核近期长视频清单、发布日期和累计播放快照，"
+                    "也会在相关章节放入已核账号资源行。正文不复制清单、资源行或日期。"
+                    "可在正文链接作者逐字稿；历史目录无需手写网址。"
+                    "经营只写公开可见的入口或该原作简介明确提及的内容，略去书籍预售、上市等日期。"
+                    "同次快照下两条作品上线时长不同，只比较如何开场和解释，不据累计播放推断效果或原因。"
+                )
+            timed_links = [url for url in workflow_basis.get("same_topic_reading", ())
+                           if workflow_basis["original_readings"].get(url, {}).get("segments")]
+            if timed_links:
+                prompt += (
+                    "\n『为什么能爆』的时间轴段落统一用这个句式起笔："
+                    "[原作标题](该条原作完整网址)在第 3 分钟……。这里的数字须换成该作时间轴的实际分钟。"
+                    "同一原作写多段时每段都重复附原链接。每部至少选前段、后半段各一处，把能核到的行动与结果写清。"
+                    "两部一起比较时另起一段。转写里不清楚的人名、地名、名次和成绩省略。"
+                )
+                for url in timed_links:
+                    prompt += f"\n有时间轴的原作：{url}"
+            trial = workflow_basis.get("reach_vs_saves")
+            if trial:
+                prompt += ("\n『你怎么照着做』必须在解释试法的同一段内链接下列一部，"
+                           f"保留完整网址：\n{trial['url']}\n{trial['focal_url']}")
+            if intake["platform"] == "B站":
+                prompt += (
+                    "\n评论仅作为单条个例。用自己的话归纳具体留言，在同一段链接对应原视频。"
+                    "不要重写表情标签或用引号把归纳当作逐字原话。"
+                    "没有可核经营来源就只写看得到的店铺入口、商品展示、物料或车型露出，省略关于品牌合作、收入和成交的判断。"
+                    "累计同日快照不代表历史走势。没有足够前后窗的作品，不推断它带高了普通稿件的中位数或涨粉。"
+                    "历史粉丝快照之间有长缺口时，不描述区间内增速、阶段或平台期。分开写作品题材变化和实际粉丝观察。"
+                    "每个分段只用能定位的行动与结果。只知道音轨转述的内容时，把它归给片中人物或解说。"
+                    "抽看片段只说明该位置可见的画面，避免概括全片机位或露出频率。无留存和回访数据时只写视频怎么构成和读者怎么验证。"
+                    "评论个例和收藏指标都不能证明观众身份、偏好或动机。只凭标题或简介时，不把猜测写成画面细节。"
+                    "试做只记录自然发生的问题，不制造车辆故障。"
+                )
+            representative = writing_basis.get("representative_work", {})
+            if representative:
+                prompt += f"\n核对的代表作：{representative['url']}；同形式普通作品：{representative['ordinary_example']}。"
+                prompt += "\n『为什么能爆』必须在统计标记之后用两段解释这两部作品，各段附上述对应原链。"
+            if groups:
+                prompt += "\n平台全景一节分别解释下列栏目适合看什么，并原样链接：\n"
+                prompt += "\n".join(f"{group['name']} {group['url']}" for group in groups)
+    if distill and previous_prompt != prompt:
+        if workflow_basis.get("scoped_format_pair"):
+            prompt += (
+                "\n\n正文写本题原作的比较和建议。近期作品清单、快照数字、已核账号资源、原作封面和画格由程序加入。"
+                "正文不要再次手写这些数据和图片，只在分析中链接材料里的原作。介绍账号时使用用户给出的完整主页。"
+            )
+        sources = [f"[对应原作]({anchor}) · [已核资料]({reference})"
+                   for reference, anchors in workflow_basis.get("supporting_sources", {}).items()
+                   for anchor in anchors if anchor != creator_workflow.CASE_SCOPE]
+        if sources:
+            prompt += (
+                "\n\n下面每行是已核对的资料与原作配对。用到逐字稿等补充资料时，在细读该作品的同一句里同时放对应原作链接和资料链接。"
+                "平台全景只介绍频道和栏目，不单列逐字稿。篇章可改写链接标题，但须用这两个原始网址。"
+                "\n" + "\n".join(sources)
+            )
     request = packet / "实际发送.md"
+    if report_revision:
+        prompt += (
+            "\n\n请按这次修订要求更新原报告。原研究问题、对象和数据窗口保持不变。"
+            "保留未要求改动且有证据的内容。先前草稿仅作为修订底稿，事实按上面的已核材料。"
+            + "\n\n<本次修订要求>\n" + revision_request + "\n</本次修订要求>"
+            + "\n\n<先前草稿>\n" + previous_native.decode("utf-8") + "\n</先前草稿>"
+        )
+    if recovered_revision_prompt:
+        if prompt != previous_prompt:
+            raise ValueError("恢复修订稿的首轮材料与本次冻结输入不同。")
+        prompt = recovered_revision_prompt
     request.write_text(prompt, encoding="utf-8")
     if distill:
         if report_sources(args.folder, args.review, args.material) != source_hashes:
@@ -961,8 +1252,8 @@ def report(args):
             raise ValueError("备稿期间原作图像发生变化，请核对原图后用新目录重试。")
     output = directory / "报告.md"
     candidate = packet / "成稿候选.md" if single_creator else output
-    events = packet / "模型事件.jsonl"
-    model = "gpt-6.2-sol"
+    events = packet / ("模型回包.json" if writer == "openclaw" else "模型事件.jsonl")
+    model = None if writer == "openclaw" else "gpt-6.2-sol"
     start = monotonic()
     started_at = datetime.now(timezone.utc).isoformat()
     returncode, run_error = None, None
@@ -986,6 +1277,11 @@ def report(args):
             "candidate_sha256": sha256(candidate.read_bytes()).hexdigest(),
             "events_sha256": sha256(events.read_bytes()).hexdigest(),
         }
+    elif writer == "openclaw":
+        returncode, run_error = openagent_writer.infer(prompt, image_args[1::2], packet)
+        native_response = openagent_writer.read_response(events)
+        if native_response and not run_error and returncode == 0:
+            candidate.write_text(native_response[1], encoding="utf-8")
     else:
         with (TemporaryDirectory(prefix="creator-case-") as sandbox,
               events.open("w", encoding="utf-8") as stdout,
@@ -1005,23 +1301,52 @@ def report(args):
                 run_error = str(exc)
 
     records = []
-    for line in events.read_text(encoding="utf-8").splitlines():
-        try:
-            records.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
+    provider_receipt = {}
     answer = candidate.read_text(encoding="utf-8") if candidate.is_file() else ""
-    messages = [e["item"]["text"] for e in records if e.get("type") == "item.completed"
-                and e.get("item", {}).get("type") == "agent_message"]
-    completion = next((e for e in reversed(records) if e.get("type") == "turn.completed"), None)
-    native_id = next((e.get("thread_id") for e in records if e.get("type") == "thread.started"), None)
-    same_message = bool(answer.strip() and messages and answer.strip() == messages[-1].strip())
-    assembled_answer = answer
-    if distill:
-        search_items = [e for e in records if e.get("item", {}).get("type") == "web_search"]
+    def native_writer_receipt(answer):
+        native_response = openagent_writer.read_response(events)
+        response, final = native_response if native_response else ({}, "")
+        metadata = response.get("result", {}).get("meta", {}).get("agentMeta", response)
+        native_id = response.get("runId")
+        completion = {"usage": metadata.get("usage")} if native_response else None
+        same_message = bool(answer.strip() and answer.strip() == final.strip())
+        provider_receipt = {
+            "gateway_run_id": native_id,
+            "model_transport": response.get("transport") or ("gateway" if native_id else None),
+            "model_used": metadata.get("model"),
+            "model_provider": metadata.get("provider"),
+            "native_response_sha256": sha256(events.read_bytes()).hexdigest() if events.is_file() else None,
+            "writer_implementation_sha256": {
+                path.name: sha256(path.read_bytes()).hexdigest()
+                for path in (Path(openagent_writer.__file__), openagent_writer.WRAPPER)
+            },
+        }
+        return native_id, completion, same_message, provider_receipt
+
+    if writer == "openclaw":
+        native_id, completion, same_message, provider_receipt = native_writer_receipt(answer)
+    else:
+        for line in events.read_text(encoding="utf-8").splitlines():
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+        messages = [e["item"]["text"] for e in records if e.get("type") == "item.completed"
+                    and e.get("item", {}).get("type") == "agent_message"]
+        completion = next((e for e in reversed(records) if e.get("type") == "turn.completed"), None)
+        native_id = next((e.get("thread_id") for e in records if e.get("type") == "thread.started"), None)
+        same_message = bool(answer.strip() and messages and answer.strip() == messages[-1].strip())
+    assembled_answer = openagent_writer.markdown_answer(answer) if writer == "openclaw" and same_message else answer
+    def check_case(assembled_answer, search_items):
+        diagnostics = []
         breakout_issue = None
-        assembled_answer = creator_workflow.fill_account_resources(assembled_answer, workflow_basis["external_rows"])
-        assembled_answer = creator_workflow.fill_archive_case(assembled_answer, workflow_basis)
+        assembled_answer = creator_workflow.fill_original_source_links(assembled_answer, workflow_basis, source_key)
+        assembled_answer = creator_workflow.fill_account_resources(
+            assembled_answer, workflow_basis["external_rows"], workflow_basis["profile_rows"],
+            attach_verified=bool(workflow_basis.get("scoped_format_pair")))
+        assembled_answer = creator_workflow.fill_archive_case(
+            assembled_answer, workflow_basis, attach_frozen=(
+                writer == "openclaw" or bool(workflow_basis.get("scoped_format_pair"))))
         try:
             works_section = creator_workflow.DISTILL_SECTIONS[creator_workflow.WORKS_SECTION]
             assembled_answer = creator_workflow.fill_breakout(
@@ -1038,6 +1363,7 @@ def report(args):
             summary_line = creator_workflow.case_summary(
                 workflow_basis["breakout"], workflow_basis["post_timeline"], intake.get("follower_history"),
                 platform=intake["platform"], archive=workflow_basis.get("archive"),
+                first_work_pair=workflow_basis.get("first_work_pair"),
             )
             if summary_line:
                 assembled_answer = creator_workflow.insert_case_evidence(
@@ -1046,8 +1372,10 @@ def report(args):
             breakout_issue = "；".join(filter(None, (breakout_issue, str(exc))))
         issues = creator_workflow.user_report_issues(
             assembled_answer, workflow_basis, intake, report_record, source_key,
-            question=None if default_task else args.question,
+            question=None if default_task else args.question, diagnostics=diagnostics,
         )
+        if writer == "openclaw" and assembled_answer.rstrip().endswith(("[已截断]", "［已截断］")):
+            issues.insert(0, "模型正文在完成前标记为已截断")
         if breakout_issue:
             issues.append(breakout_issue)
         if search_items:
@@ -1060,17 +1388,49 @@ def report(args):
                 issues.append("成稿期间原作图像发生变化")
         except (OSError, ValueError):
             issues.append("成稿期间来源或原作图像已经无法核对")
+        return assembled_answer, issues, diagnostics
+    first_attempt = None
+    if distill:
+        search_items = [e for e in records if e.get("item", {}).get("type") == "web_search"]
+        assembled_answer, issues, diagnostics = check_case(assembled_answer, search_items)
+        can_revise = (
+            writer == "openclaw" and same_message and returncode == 0 and not run_error and not saved_run
+            and issues and all(not issue.startswith(("成稿期间", "写稿阶段", "模型正文")) for issue in issues)
+        )
+        if can_revise:
+            revision = packet / "首稿"
+            revision.mkdir()
+            first_attempt = {
+                "template_issues": issues, "diagnostics": diagnostics,
+                "report_sha256": sha256(candidate.read_bytes()).hexdigest(),
+                "response_sha256": sha256(events.read_bytes()).hexdigest(),
+            }
+            creator_workflow.save(revision / "校验.json", first_attempt)
+            for file in (candidate, request, events, packet / "模型错误.log"):
+                if file.is_file():
+                    file.replace(revision / file.name)
+            raw = openagent_writer.markdown_answer(answer)
+            prompt = revision_prompt(prompt, first_attempt, raw)
+            request.write_text(prompt, encoding="utf-8")
+            returncode, run_error = openagent_writer.infer(prompt, image_args[1::2], packet)
+            response = openagent_writer.read_response(events)
+            answer = response[1] if response and not run_error and returncode == 0 else ""
+            if answer:
+                candidate.write_text(answer, encoding="utf-8")
+            native_id, completion, same_message, provider_receipt = native_writer_receipt(answer)
+            assembled_answer, issues, diagnostics = check_case(openagent_writer.markdown_answer(answer), search_items)
     else:
-        issues = report_issues(answer, fixed_template, metric_links, allow_special=not single_creator)
+        diagnostics = []
+        issues = report_issues(assembled_answer, fixed_template, metric_links, allow_special=not single_creator)
         if single_creator:
-            issues.extend(diagnosis.check_single_structure(answer, fixed_template))
+            issues.extend(diagnosis.check_single_structure(assembled_answer, fixed_template))
         if single_check is not None:
-            issues.extend(diagnosis.check_single_report(answer, source_key, single_check))
+            issues.extend(diagnosis.check_single_report(assembled_answer, source_key, single_check))
         if workflow_basis is not None:
-            issues.extend(creator_workflow.draft_issues(answer, workflow_basis, source_key))
+            issues.extend(creator_workflow.draft_issues(assembled_answer, workflow_basis, source_key))
     shooting_sheet = ""
     if args.shooting_sheet:
-        shooting_sheet, sheet_issues = creator_workflow.shooting_sheet_draft(answer)
+        shooting_sheet, sheet_issues = creator_workflow.shooting_sheet_draft(assembled_answer)
         issues.extend(sheet_issues)
     if decision and not single_creator:
         issues.extend(decision_issues(answer, decision))
@@ -1079,7 +1439,7 @@ def report(args):
     if account_diagnosis:
         issues.extend(diagnosis.check_report(answer, target_links, benchmark_links, source_key))
     if (run_error or (saved_run is None and returncode != 0)
-            or not native_id or completion is None or not same_message):
+            or (writer != "openclaw" and not native_id) or completion is None or not same_message):
         issues.append("无法核对原生成稿")
     native_hash = None
     if not issues and assembled_answer != answer:
@@ -1094,7 +1454,9 @@ def report(args):
             "image_files_sha256": report_images,
             "case_overview": creator_workflow.case_overview(workflow_basis, intake, source_key),
             "source_files_sha256": source_hashes} if distill else {}),
+        "writer": writer,
         "model_requested": model,
+        **provider_receipt,
         "cli": cli,
         "started_at": started_at,
         "finished_at": datetime.now(timezone.utc).isoformat(),
@@ -1102,6 +1464,7 @@ def report(args):
         "native_thread_id": native_id,
         **({"recovered_native_run": saved_run} if saved_run else {}),
         **({"reused_public_collection": recovered_collection} if recovered_collection else {}),
+        **({"requested_revision": report_revision} if report_revision else {}),
         "returncode": returncode,
         "run_error": run_error,
         "usage": completion.get("usage") if completion else None,
@@ -1127,6 +1490,8 @@ def report(args):
            if shooting_sheet and not issues else {}),
         "matches_native_final": same_message,
         "template_issues": issues,
+        **({"template_diagnostics": diagnostics} if diagnostics else {}),
+        **({"revision": {"initial_draft": first_attempt}} if first_attempt else {}),
     }
     (packet / "回执.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
     if issues:
@@ -1145,7 +1510,12 @@ def export(args):
         from report_html import export_report
     except ModuleNotFoundError as exc:
         raise ValueError("HTML 导出需要 beautifulsoup4 和 markdown-it-py。") from exc
-    export_report(args.report.resolve(), args.output.resolve())
+    word_output = args.word_output.resolve() if args.word_output else None
+    export_report(args.report.resolve(), args.output.resolve(), word_output=word_output)
+    if word_output:
+        from report_word import export_word
+        export_word(args.output.resolve(), word_output)
+        print(f"Word 已保存至 {word_output}")
     print(f"HTML 已保存至 {args.output.resolve()}")
 
 
@@ -1168,6 +1538,10 @@ def main():
             command.add_argument("--material", type=Path, action="append", default=[],
                                  help="附上已核实的补充 Markdown 材料，可重复使用。")
             command.add_argument("--account", help="目标博主的公开账号主页，启用五平台单博主工作流。")
+            command.add_argument("--work-url", help="用户指定的原作，须能归属同一账号。")
+            command.add_argument("--window-start")
+            command.add_argument("--window-end")
+            command.add_argument("--timezone")
             command.add_argument("--niche", help="这次重点研究的内容赛道。")
             command.add_argument("--discovery", type=Path, help="宿主已核实的 B 站合集锚点、同行作品和窗口。")
             command.add_argument("--live", action="store_true", help="只从主页现场取数，跳过索引。")
@@ -1175,17 +1549,22 @@ def main():
             command.add_argument("--dtk-page", type=Path, action="append", default=[],
                                  help="补入 Evil0ctal DTK 的归一化作者作品页 JSON，可重复。")
             command.add_argument("--douyin-index", type=Path, help="补入原站后台浏览器作品栏完整链接清单，核对置顶、尾页、总数及日期边界。")
+            command.add_argument("--writer", choices=("codex", "openclaw"), default="codex",
+                                 help="报告撰写模型接入，默认本机 Codex。")
             command.add_argument("--review", type=Path, help="已核作品对照、片内观察、同行、评论和外部拆解。")
             command.add_argument("--shooting-sheet", action="store_true", help="同时保存独立拍摄单和试拍比较步骤。")
             command.add_argument("--reader-first", action="store_true", help="兼容旧命令，使用指定冻结目录并保存一份完整报告。")
             command.add_argument("--resume-draft", type=Path,
                                  help="复用已有原生草稿并重新执行当前保存检查。须匹配原次模型输入、原作图像及终轮事件。")
             command.add_argument("--resume-collection", type=Path,
-                                 help="同一原请求的公开采集已结束、草稿被拦时，核对原采集后重新写稿。")
+                                 help="同一原请求使用已核且摘要一致的公开采集重新写稿。")
+            command.add_argument("--revise-report", type=Path, help="用原成稿和冻结材料按新指示修订。")
+            command.add_argument("--revision", help="与原问题分开保存的修改要求。")
         command.set_defaults(run=run)
     html_export = commands.add_parser("export", help="从本次已核对的报告.md 生成可离线打开的 HTML。")
     html_export.add_argument("report", type=Path)
     html_export.add_argument("--output", required=True, type=Path)
+    html_export.add_argument("--word-output", type=Path, help="同时导出同一正文的 Word。")
     html_export.set_defaults(run=export)
     from public_refresh import add_command
     add_command(commands)

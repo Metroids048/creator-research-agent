@@ -1,7 +1,7 @@
 """Intake and evidence checks for the single-creator report."""
 
 from collections import Counter, defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -9,6 +9,7 @@ import re
 from statistics import median
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from bilibili_media import READINGS_FILE, minute_text
 from diagnosis import qualifies_breakthrough
@@ -20,8 +21,8 @@ PLATFORMS = {
     "B站": ({"space.bilibili.com"}, "公开稿件和合集；完整投稿或后台数据需另核授权或导出"),
     "抖音": ({"douyin.com", "www.douyin.com"}, "公开账号和作品；作者授权导出或合规数据服务"),
     "YouTube": ({"youtube.com", "www.youtube.com", "m.youtube.com"}, "公开页面或 Data API 列表与评论；字幕和后台需相应授权"),
-    "X": ({"x.com", "www.x.com", "twitter.com", "www.twitter.com"}, "公开帖子或授权并有额度的 X API"),
-    "Instagram": ({"instagram.com", "www.instagram.com"}, "公开作品或适用专业账号的 Business Discovery／授权导出"),
+    "X": ({"x.com", "www.x.com", "twitter.com", "www.twitter.com"}, "FxEmbed 公开资料、原帖或已核导入"),
+    "Instagram": ({"instagram.com", "www.instagram.com"}, "Instagram 游客公开页、原作或已核导入"),
 }
 RANGE_LINE = "**证据范围：{}。**"
 POINT_FIELDS = ("post_id", "seconds", "observation", "url")
@@ -94,10 +95,51 @@ def identify(url, source_key):
     return platform, (host, key)
 
 
+def explicit_scope(args):
+    start = getattr(args, "window_start", None)
+    end = getattr(args, "window_end", None)
+    timezone = getattr(args, "timezone", None)
+    scope = {}
+    if start or end:
+        if not (start and end and re.fullmatch(r"\d{4}-\d{2}-\d{2}", start)
+                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", end) and date.fromisoformat(start) <= date.fromisoformat(end)):
+            raise ValueError("请提供有效的起止日期，格式 YYYY-MM-DD。")
+        scope["requested_window"] = [start, end]
+    if timezone or start:
+        timezone = timezone or "Asia/Shanghai"
+        try:
+            ZoneInfo(timezone)
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise ValueError("无法识别所给时区，请用 IANA 时区名称。") from exc
+        scope["requested_timezone"] = timezone
+    if work := getattr(args, "work_url", None):
+        url = urlsplit(work)
+        if url.scheme != "https" or not url.hostname or url.username or url.password or url.port:
+            raise ValueError("请提供 HTTPS 作品原链。")
+        scope["requested_work"] = work
+    return scope
+
+
+def window_date(value, timezone):
+    if not value:
+        return None
+    if len(value) == 10:
+        return value if timezone == "Asia/Shanghai" else None
+    try:
+        published = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if published.tzinfo is None:
+        return published.date().isoformat() if timezone == "Asia/Shanghai" else None
+    return published.astimezone(ZoneInfo(timezone)).date().isoformat()
+
+
 def start(args, root, source_key, load_files, *, resume_route=None):
     import asyncio
     from bilibili_public import collect
     from douyin_public import collect as collect_douyin, merge_douyin_sources, public_dtk_pages
+    from instagram_public import collect as collect_instagram
+    from x_public import collect as collect_x
     from youtube_public import collect as collect_youtube
 
     platform, key = identify(args.account, source_key)
@@ -119,7 +161,10 @@ def start(args, root, source_key, load_files, *, resume_route=None):
     if not args.folder and args.material and not args.discovery:
         raise ValueError("已有补证材料请与作品目录或 B 站公开发现记录一起输入。")
     args.platform = [platform]
-    request = {"platform": platform, "niche": args.niche, "account_url": args.account}
+    scope = explicit_scope(args)
+    if scope.get("requested_work") and work_key(scope["requested_work"], source_key)[0] not in POST_HOSTS[platform]:
+        raise ValueError("作品链接和已核主页的平台不一致。请核对原链接。")
+    request = {"platform": platform, "niche": args.niche, "account_url": args.account, **scope}
     result = {**request, "kind": "single_creator_workflow", "route": "host_discovery_needed",
               "authorized_source": PLATFORMS[platform][1]}
     indexed = None
@@ -153,22 +198,38 @@ def start(args, root, source_key, load_files, *, resume_route=None):
             args.folder = root / indexed["folder"]
             args.material = [root / path for path in indexed["materials"]]
             result.update(route="indexed_evidence", source_id=indexed["id"])
-        elif platform in {"B站", "抖音", "YouTube"}:
+        else:
             folder = args.output / "采集"
             try:
                 if platform == "B站":
                     collect(request, None, folder)
                 elif platform == "抖音":
                     asyncio.run(collect_douyin(request, folder))
+                elif platform == "X":
+                    collect_x(request, folder)
+                elif platform == "Instagram":
+                    collect_instagram(request, folder)
                 else:
-                    collect_youtube(request, folder)
+                    collect_youtube({**request, "question": getattr(args, "question", None)}, folder)
                     args.material = [folder / "公开补证.md"]
             except (OSError, ValueError) as exc:
+                receipt = folder / "公开采集回执.json"
+                if receipt.is_file():
+                    result["source_receipt"] = str(receipt.resolve())
                 return {**result, "route": "public_collection_failed", "source_error": str(exc)}
-            args.folder = folder
-            result["route"] = {"B站": "bilibili_public", "抖音": "douyin_public", "YouTube": "youtube_public"}[platform]
+            else:
+                args.folder = folder
+                result["route"] = {"B站": "bilibili_public", "抖音": "douyin_public", "YouTube": "youtube_public",
+                                   "X": "x_fxembed_public", "Instagram": "instagram_guest_public"}[platform]
 
     if args.folder is None:
+        if platform in {"X", "Instagram"}:
+            result["next_collection"] = {
+                "kind": "authorized_timeline_import" if platform == "X" else "authorized_media_import",
+                "homepage": args.account,
+                "reason": PLATFORMS[platform][1],
+                "resume_argument": "--folder",
+            }
         return result
     if result["route"] == "douyin_public" and not supplement:
         native = json.loads((args.folder / "公开采集回执.json").read_text(encoding="utf-8"))
@@ -194,11 +255,28 @@ def start(args, root, source_key, load_files, *, resume_route=None):
         raise ValueError("采集回执的主页与请求不一致。")
     result["coverage"] = public.get("coverage")
     result["window"] = public.get("window_beijing")
+    if platform == "YouTube" and "catalog_window_beijing" in public:
+        result["catalog_window"] = public["catalog_window_beijing"]
+        result["in_window_count"] = public.get("in_window_count")
+        result["original_coverage"] = public.get("original_coverage")
+        if "shorts_shelf" in public:
+            result["shorts_shelf"] = public["shorts_shelf"]
     # The Bilibili collector already checks failures and date conflicts against the window.
     bili_window_checked = platform == "B站" and public.get("listing_window_complete") is True
     result["window_complete"] = public.get("window_complete") is True and (
         bili_window_checked or not (public.get("detail_errors") or public.get("date_conflicts"))
     )
+    if requested := scope.get("requested_window"):
+        coverage_window = result["window"]
+        observed_on = window_date(public.get("collected_at"), scope["requested_timezone"])
+        result["collected_window_beijing"] = coverage_window
+        result["window_complete"] = bool(
+            result["window_complete"] and scope["requested_timezone"] == "Asia/Shanghai"
+            and coverage_window and coverage_window[0] <= requested[0] <= requested[1] <= coverage_window[1]
+            and observed_on and requested[1] <= observed_on
+        )
+        if scope["requested_timezone"] == "Asia/Shanghai":
+            result["window"] = requested
     if public:
         if platform == "抖音" and not public.get("window_complete"):
             result["next_collection"] = {"kind": "douyin_native_author_shelf",
@@ -220,6 +298,10 @@ def start(args, root, source_key, load_files, *, resume_route=None):
             result["scope"] = "公开检索候选稿件详情，合集及主页全量未核"
         result["collected_at"] = public.get("collected_at")
         result["comment_requests"] = public.get("comment_requests", [])
+        if platform == "X" and "pages" in public:
+            result["timeline_pages"] = public["pages"]
+        if platform == "Instagram" and "visible_shelf" in public:
+            result["visible_shelf"] = public["visible_shelf"]
         if result["route"] == "youtube_public":
             result["archive_probes"] = public["archive_probes"]
             result["original_coverage"] = public["original_coverage"]
@@ -232,7 +314,10 @@ def start(args, root, source_key, load_files, *, resume_route=None):
     profiles.extend(public.get("profiles", []))
     if platform == "B站":
         result["target"] = key[1].strip("/")
-        if result["route"] == "bilibili_public" and public.get("input", {}).get("account_url"):
+        if public.get("input", {}).get("account_url") and result["route"] in {"bilibili_public", "evidence_import"}:
+            if result["route"] == "evidence_import":
+                result["route"] = "bilibili_public_replay"
+                result["source_snapshot"] = public.get("collected_at")
             result["collections"] = [
                 {**group, "url": f"https://space.bilibili.com/{result['target']}/lists/{group['id']}?type={group['kind']}"}
                 for group in public.get("collections", [])
@@ -244,6 +329,16 @@ def start(args, root, source_key, load_files, *, resume_route=None):
             result["followup_collection"] = public.get("followup_collection") or {}
             result["year_reference_ids"] = public.get("year_reference_ids", [])
             result["archive"] = public.get("archive") or {}
+            if shelf := public.get("archive_shelf"):
+                result["profile_post_count"] = shelf.get("homepage_count")
+                if not shelf.get("complete"):
+                    result["next_collection"] = {
+                        "kind": "bilibili_original_upload_catalog",
+                        "homepage": args.account.rstrip("/") + "/upload/video",
+                        "reason": shelf.get("stop") or "主页投稿目录未闭合",
+                    }
+            if catalog := public.get("supplementary_catalog"):
+                result["supplementary_catalog"] = catalog
             readings = args.folder / READINGS_FILE
             if readings.is_file():
                 result["original_readings"] = json.loads(readings.read_text(encoding="utf-8"))
@@ -328,6 +423,18 @@ def point_evidence(rows, posts, source_key, review_path):
     return result, counts
 
 
+def public_comment_url(platform, url, comment_id):
+    if platform == "B站":
+        return f"{url}#reply{comment_id}"
+    if platform == "YouTube" and re.fullmatch(r"Ug[A-Za-z0-9_-]{8,80}", comment_id):
+        parts = urlsplit(url)
+        video_ids = parse_qs(parts.query).get("v", [])
+        if (parts.scheme == "https" and parts.netloc in {"youtube.com", "www.youtube.com", "m.youtube.com"}
+                and parts.path == "/watch" and len(video_ids) == 1 and re.fullmatch(r"[\w-]+", video_ids[0], re.ASCII)):
+            return f"https://www.youtube.com/watch?v={video_ids[0]}&lc={comment_id}"
+    return url
+
+
 def comment_evidence(themes, related, target_posts, platform):
     repeated = []
     for theme in themes:
@@ -347,7 +454,7 @@ def comment_evidence(themes, related, target_posts, platform):
                 if not excerpt or excerpt not in " ".join(source["text"].split()):
                     raise ValueError(f"评论摘录和已取原文不符：{pid} / {cid}")
                 url = target_posts[pid]["url"]
-                comment_url = url + "#reply" + cid if platform == "B站" else url
+                comment_url = public_comment_url(platform, url, cid)
                 group[role].append({"post_id": pid, "comment_id": cid, "post_url": url,
                                     "link": comment_url, "excerpt": excerpt, "sample_method": source["sampling"]})
         repeated.append(group)
@@ -392,7 +499,9 @@ def in_verified_window(post, bounds, window_status):
 def breakout_evidence(posts, intake, metric_value, window_status, metric_names, *, preferred=None):
     """Compare the highest observation with the other works in one comparable cohort."""
     by_day = defaultdict(list)
-    window = intake.get("window")
+    requested = intake.get("requested_window")
+    window = requested or intake.get("window")
+    timezone = intake.get("requested_timezone", "Asia/Shanghai") if requested else "Asia/Shanghai"
     bounds = tuple(map(observed_date, window)) if isinstance(window, (list, tuple)) and len(window) == 2 else ()
     profile = next((p for p in intake["profiles"] if str(p["account_id"]) == intake["target"]), {})
     name = " ".join((profile.get("name") or "目标账号").split()).replace("[", "［").replace("]", "］")
@@ -403,12 +512,14 @@ def breakout_evidence(posts, intake, metric_value, window_status, metric_names, 
     if not bounds or not all(bounds) or bounds[0] > bounds[1]:
         rows.append(f"[{name}]({intake['account_url']})的作品缺少可核对的日期，无法按同一段时间比较。")
         return result
-    rows.append(f"比较范围是 {bounds[0]} 到 {bounds[1]}（北京时间）发出的作品。{scope}")
+    label = "北京时间" if timezone == "Asia/Shanghai" else timezone
+    rows.append(f"比较范围是 {bounds[0]} 到 {bounds[1]}（{label}）发出的作品。{scope}")
     for post in posts:
         kind = post.get("type")
         snapshot = observed_date(post.get("collected_at"))
         published = observed_date(post.get("published_at"))
-        if kind and in_verified_window(post, bounds, window_status) and snapshot and snapshot >= published:
+        inside = window_status(post) == "inside" if requested else in_verified_window(post, bounds, window_status)
+        if kind and inside and snapshot and published and snapshot >= published:
             if intake["platform"] == "B站" and kind == "video" and re.match(
                 r"^\s*[【\[]直播回放[】\]]", post.get("title") or ""
             ):
@@ -640,7 +751,8 @@ def accept_evidence(record, intake, review, metric_value, window_status, source_
                     raise ValueError("作品 ID 与原作链接不一致。")
     bounds = tuple(map(observed_date, intake.get("window") or []))
     inside = [p for p in target_posts.values()
-              if (in_verified_window(p, bounds, window_status) if distill and len(bounds) == 2 and all(bounds)
+              if (in_verified_window(p, bounds, window_status)
+                  if distill and not intake.get("requested_window") and len(bounds) == 2 and all(bounds)
                   else window_status(p) == "inside")]
 
     selection = review.get("selection", {})
@@ -681,7 +793,8 @@ def accept_evidence(record, intake, review, metric_value, window_status, source_
     public_pair = [target_posts[pid] for pid in pair_ids if pid in target_posts]
     max_comparison = 5 if distill else 2
     if (not 2 <= len(public_pair) <= max_comparison or len(public_pair) != len(pair_ids)
-            or len(set(pair_ids)) != len(pair_ids)):
+            or len(set(pair_ids)) != len(pair_ids)
+            or (intake.get("requested_window") and any(p not in inside for p in public_pair))):
         public_pair = []
     examples = [high, *controls] if high else public_pair or sorted(
         target_posts.values(), key=lambda p: (window_status(p) != "inside", not p.get("title"))
@@ -748,7 +861,12 @@ def accept_evidence(record, intake, review, metric_value, window_status, source_
                               for kind, posts in types.items())
             by_section[DATA_SECTION].append(f"样本含{counts}。")
     row_metric = rank_metric if distill else None
-    if intake.get("season") and intake.get("window"):
+    if requested := intake.get("requested_window"):
+        timezone = intake["requested_timezone"]
+        by_section[scope].append(f"本次指定 {requested[0]} 至 {requested[1]}（{timezone}）。"
+                                 f"已核窗内 {len(inside)} 条。"
+                                 + ("该窗口已核齐。" if intake.get("window_complete") else "该窗口尚未核齐。"))
+    elif intake.get("season") and intake.get("window"):
         start, end = intake["window"]
         season = intake["season"]
         by_section[scope].append(
@@ -839,7 +957,12 @@ def accept_evidence(record, intake, review, metric_value, window_status, source_
         auto_frames = read_review_frames(intake, review, target_posts, review_path) if review.get("frames") else []
         by_section[works].extend(frame["embed"] for frame in auto_frames)
     if distill:
-        breakout = breakout_evidence(target_posts.values(), intake, metric_value, window_status, metric_names,
+        comparison = review.get("comparison") or {}
+        scoped_format_pair = (platform == "YouTube" and intake.get("catalog_window") != intake.get("window")
+                              and comparison.get("same_topic") is False and bool(public_pair))
+        breakout_posts = ([target_posts[pid] for pid in comparison.get("post_ids", []) if pid in target_posts]
+                          if scoped_format_pair else target_posts.values())
+        breakout = breakout_evidence(breakout_posts, intake, metric_value, window_status, metric_names,
                                      preferred=high["post_id"] if high else None)
         posting = {}
         career = {}
@@ -896,12 +1019,18 @@ def accept_evidence(record, intake, review, metric_value, window_status, source_
             if sum(metric_value(p.get(field)) is not None for p in observed_pair) >= 2
         ] if comparable else []
         first_work_pair = {}
-        if len(observed_pair) == 2 and {"views", "saves"} <= set(comparison_fields):
+        public_bilibili = intake.get("route") in {"bilibili_public", "bilibili_public_replay"}
+        public_youtube = intake.get("route") == "youtube_public"
+        comparison_label = ("同形式近期作品" if (review.get("comparison") or {}).get("same_topic") is False
+                            else "同题原作")
+        if len(observed_pair) == 2 and "views" in comparison_fields and (
+                "saves" in comparison_fields or public_bilibili or public_youtube):
             first_work_pair = {
                 "rows": [{"url": p["url"], "title": p["title"], "day": p["published_at"][:10],
-                          "views": metric_value(p["views"]), "saves": metric_value(p["saves"])}
+                          "views": metric_value(p["views"]), "saves": metric_value(p.get("saves"))}
                          for p in sorted(observed_pair, key=lambda p: p["published_at"])],
                 "snapshot": next(iter(snapshot_days)).isoformat(), "metric": metric_names["views"],
+                "label": comparison_label,
             }
         if comparison_fields:
             # The comparison table and appendix already show the role rows' exact counts.
@@ -910,7 +1039,7 @@ def accept_evidence(record, intake, review, metric_value, window_status, source_
             by_section[works] = [row for row in by_section[works] if row not in role_rows]
             label_row = " | ".join(metric_names[field] for field in comparison_fields)
             column_alignments = " | ".join(["---:"] * len(comparison_fields))
-            comparison_rows = [f"| 同题原作 | 发布日期 | {label_row} |", f"| --- | --- | {column_alignments} |"]
+            comparison_rows = [f"| {comparison_label} | 发布日期 | {label_row} |", f"| --- | --- | {column_alignments} |"]
             for post in observed_pair:
                 counts = [metric_value(post.get(field)) for field in comparison_fields]
                 values = " | ".join(f"{count:,}" if count is not None else "—" for count in counts)
@@ -942,6 +1071,18 @@ def accept_evidence(record, intake, review, metric_value, window_status, source_
         if not archive.get("owned"):
             by_section[DATA_SECTION].append(f"本次核对 {len(target_posts)} 条目标作品。取得公开计数的作品数为{coverage}。")
         by_section[DATA_SECTION][:0] = by_section.pop(FACTS_SECTION, [])
+        shorts = intake.get("shorts_shelf") if platform == "YouTube" else None
+        if shorts and shorts.get("ids"):
+            from youtube_public import short_coverage_text
+
+            by_section[DATA_SECTION].append(f"[官方 Shorts 页]({shorts['url']}){short_coverage_text(shorts)}")
+        if scoped_format_pair:
+            by_section[DATA_SECTION].extend(breakout["rows"])
+            if inside:
+                by_section[CASE_HISTORY].append("**研究窗口内已核长视频**")
+                for post in sorted(inside, key=lambda post: post["published_at"]):
+                    row = work_row(post, None, metric_names, metric_value)
+                    by_section[CASE_HISTORY].append(f"- {post['published_at'][:10]} · {row[2:]}")
         by_section = {DISTILL_SECTIONS.get(section, section): rows for section, rows in by_section.items() if rows}
 
     gaps = [reason for condition, reason in (
@@ -979,15 +1120,18 @@ def accept_evidence(record, intake, review, metric_value, window_status, source_
         "auto_frames": auto_frames, "peer_rows": peer_rows,
         "comment_themes": repeated, "required_links": list(dict.fromkeys(required)),
         "target_links": [p["url"] for p in target_posts.values()],
-        "same_topic_reading": [p["url"] for p in public_pair] if distill and public_pair and all(
+            "same_topic_reading": [p["url"] for p in public_pair] if distill and public_pair and (
+                (review.get("comparison") or {}).get("same_topic") is not False) and all(
             p.get("caption_text") or p.get("chapters") or p.get("body") or p.get("description")
+            or intake.get("original_readings", {}).get(p["post_id"], {}).get("segments")
             for p in public_pair
         ) else [],
         "measured_target_links": measured_links,
         "platform_post_links": [p["url"] for p in platform_posts],
         "platform_post_owners": {p["url"]: p["account_id"] for p in platform_posts},
-        "known_comment_links": ([posts_by_id[pid]["url"] + "#reply" + cid for pid, cid in all_comments]
-                                if platform == "B站" else []),
+        "known_comment_links": [link for pid, cid in all_comments
+                                if (link := public_comment_url(platform, posts_by_id[pid]["url"], cid))
+                                != posts_by_id[pid]["url"]],
         "moments": [{k: row[k] for k in (*POINT_FIELDS, "kind")} for row in points],
         "verified_moment_rows": list(point_rows.values()),
         "required_rows": dict(by_section),
@@ -995,10 +1139,16 @@ def accept_evidence(record, intake, review, metric_value, window_status, source_
             "breakout": breakout,
             "reach_vs_saves": reach_save_counterexample(breakout, target_posts, metric_names["saves"]),
             "first_work_pair": first_work_pair,
+            "scoped_format_pair": scoped_format_pair,
             "catalog": catalog_evidence(intake, target_posts),
             "archive": archive,
-            "original_readings": {target_posts[pid]["url"]: reading for pid, reading in
-                                  intake.get("original_readings", {}).items() if pid in target_posts},
+            "original_readings": {
+                target_posts[pid]["url"]: {
+                    **reading, "duration_seconds": reading.get("duration_seconds") or
+                    metric_value(target_posts[pid].get("duration_seconds")),
+                }
+                for pid, reading in intake.get("original_readings", {}).items() if pid in target_posts
+            },
             "posting_rhythm_rows": posting.get("rhythm_rows", []),
             "post_timeline": timeline,
             "career": career,
@@ -1027,6 +1177,38 @@ def accept_evidence(record, intake, review, metric_value, window_status, source_
 
 POST_HOSTS = {"B站": {"bilibili.com"}, "抖音": {"douyin.com"}, "YouTube": {"youtube.com", "m.youtube.com"},
               "X": {"x.com", "twitter.com"}, "Instagram": {"instagram.com"}}
+
+
+def work_key(url, source_key):
+    host, path = source_key(url)
+    if host in {"youtube.com", "m.youtube.com"}:
+        return "youtube.com", path.replace("/shorts/", "/watch/", 1)
+    if host in {"x.com", "twitter.com"}:
+        if match := re.search(r"/status/(\d+)$", path):
+            return "x.com", match[1]
+    if host == "instagram.com":
+        if match := re.fullmatch(r"/(?:(?:[A-Za-z0-9_.]+)/)?(?:p|reel|tv)/([A-Za-z0-9_-]+)", path):
+            return host, match[1]
+    return host, path
+
+
+def unsupported_media_claim(prose):
+    for clause in re.split(r"[。！？\n，；]", prose):
+        if re.search(r"(?:未|没|不能|无法|不宜|不据此|无从).{0,10}(?:核|证|推断|视为|当作|看见|拍到|出现|留存|回访)", clause):
+            continue
+        if re.search(r"能看见.{0,12}(?:亮|熄灭).{0,8}(?:场面|画面)|镜头(?:拍到|拍下|确实记录了)|"
+                     r"(?:抽看|抽取|截取|已核|已取)(?:到|的)?(?:的)?画格(?:里|中|(?:可以|能够)?(?:显示|看见|看出))|"
+                     r"画面(?:里|中)(?:实际|确实)?(?:出现了|看得到)|"
+                     r"(?:现场|实拍)画面(?:能|可以|足以)(?:证明|证实|确认)|"
+                     r"(?:全片|全程).{0,20}(?:镜头|露出)|"
+                     r"(?:全片|全程).{0,20}反复出现|镜头始终(?:贴|对准|跟着)|"
+                     r"(?:正片|长集).{0,8}反复出现", clause):
+            return "原作画面判断须引用已核画格与对应秒点。逐字稿中的回述只支持作者原话。"
+        if re.search(r"(?:留存率|完播率|回访率)(?:更高|提高|提升|上升|更好)|"
+                     r"(?:提高|带来|提升|推高|改善)(?:了)?(?:留存率|完播率|回访率)|"
+                     r"全集里最能留住人|把观众拉回来", clause):
+            return "完播、留存和回访变化须有该作品的实际行为数据。"
+    return None
 
 def niche_issues(section, basis, intake, public_links, source_key):
     """Check that each comparison has a public creator page and their original work."""
@@ -1130,7 +1312,7 @@ def draft_issues(answer, basis, source_key):
     issues = []
     links = re.findall(r"\]\((https?://[^\s)]+)\)", answer)
     originals = {source_key(link) for link in links}
-    if any((url not in links if "t=" in url or "#reply" in url else source_key(url) not in originals)
+    if any((url not in links if "t=" in url or "#reply" in url or "lc=" in url else source_key(url) not in originals)
            for url in basis["required_links"]):
         issues.append("报告未引用已核对照原作、评论原帖或实际秒点")
     target_keys = {source_key(link) for link in basis["target_links"]}
@@ -1242,7 +1424,8 @@ def draft_issues(answer, basis, source_key):
         path = cover["report_path"]
         if f"]({path})" not in answer and f"](<{path}>)" not in answer:
             issues.append("报告缺少已核原作封面链接")
-    comments = {url for url in links if source_key(url) in post_keys and urlsplit(url).fragment.startswith("reply")}
+    comments = {url for url in links if source_key(url) in post_keys and (urlsplit(url).fragment.startswith("reply")
+                or "lc" in parse_qs(urlsplit(url).query, keep_blank_values=True))}
     if comments - set(basis["known_comment_links"]):
         issues.append("报告使用了无法归到原帖的评论链接")
     if (not basis["breakthrough_verified"] and re.search(
@@ -1387,7 +1570,10 @@ def breakout_display(breakout, full_case, *, has_inline_comparison=False):
         if appendix:
             notes.append(appendix)
         return f"{outcome}\n\n{comparison}" if table_in_body else outcome, "\n\n".join(notes)
-    return "\n\n".join([*([outcome] if outcome else []), *breakout["rows"]]), appendix
+    display = "\n\n".join([*([outcome] if outcome else []), *breakout["rows"]])
+    if full_case and not display:
+        display = "按本次已核样本和可比口径，未确认账号爆点。"
+    return display, appendix
 
 
 def exact_comparison_table(rows):
@@ -1441,17 +1627,26 @@ ARCHIVE_DRAFT_RULES = """本次有历年公开投稿目录，按以上九节写�
 """
 
 
-def fill_archive_case(answer, basis):
+def fill_archive_case(answer, basis, *, attach_frozen=False):
     """Attach generated scope and on-topic comparison without making the writer copy them."""
-    if not basis.get("archive"):
-        return answer
     required = basis["required_rows"]
+    recent = required.get(CASE_HISTORY, ()) if basis.get("scoped_format_pair") else ()
+    if recent:
+        for row in recent:
+            answer = re.sub(rf"(?m)^{re.escape(row)}\n?", "", answer)
+        answer = insert_case_evidence(answer, CASE_HISTORY, "\n\n".join((recent[0], "\n".join(recent[1:]))))
+    if not (basis.get("archive") or attach_frozen):
+        return answer
     scope = "\n".join(required.get(DISTILL_SECTIONS[DATA_SECTION], ()))
     if scope and answer.count(ARCHIVE_SCOPE_SLOT) == 1:
         originals = [reading["kind"] for reading in basis.get("original_readings", {}).values()
                      if reading.get("segments")]
         if "公开正片音轨转写" in originals:
             scope += "\n\n片中经过和成绩据公开正片音轨转写，分钟为回看位置，圈速等结果沿用片中口径。"
+        if attach_frozen and basis.get("scoped_format_pair"):
+            # A focused public report owns its scope appendix in code, including for older returned drafts.
+            answer = re.sub(rf"(?ms)(^## {CASE_SCOPE}[ \t]*\n)(?:(?!^## ).)*\Z",
+                            lambda match: match[1] + "\n" + scope, answer, count=1)
         answer = re.sub(rf"(?m)(^## {CASE_SCOPE}\n\n){re.escape(ARCHIVE_SCOPE_SLOT)}(?=\s*\Z)",
                         lambda match: match[1] + scope, answer, count=1)
     comparison = exact_comparison_table(required.get(DISTILL_SECTIONS[WORKS_SECTION], ()))
@@ -1582,9 +1777,12 @@ def archive_report_rows(archive, detail_count):
     def number(value):
         return f"{value:,.1f}".removesuffix(".0")
 
-    count = "现存公开投稿" if archive["complete"] else "目录已见投稿"
+    shelf = f"[B站公开投稿目录]({archive['source']})"
+    coverage = "目录已核到末页。" if archive["complete"] else "目录覆盖有限。"
     years = ["**历年投稿与当年播放最高的作品**", "",
-             f"| 年份 | {count} | 当年播放最高（发布日期） | 累计播放 |",
+             f"截至 {archive['snapshot']}，{shelf}共核到 {archive['listed']:,} 条，"
+             f"其中 {archive['owned']:,} 条的首位署名为该账号。{coverage}", "",
+             "| 年份 | 首位署名为该账号 | 当年播放最高（发布日期） | 累计播放 |",
              "| --- | ---: | --- | ---: |"]
     for row in archive["years"]:
         top = row["highest"]
@@ -1618,7 +1816,6 @@ def archive_report_rows(archive, detail_count):
         summary = "。".join(f"{work(row['pivot'])}前后各 {row['days']} 天，有播放数且时长相近的投稿分别是 "
                             f"{row['measured_counts'][0]} 条和 {row['measured_counts'][1]} 条" for row in nearby)
         years.extend(["", f"{summary}。每侧都达到 5 条才列中位数。"])
-    shelf = f"[B站公开投稿目录]({archive['source']})"
     scope = [f"截至 {archive['snapshot']}，{shelf}列出 {archive['listed']:,} 条，"
              f"其中 {archive['owned']:,} 条的首位署名是这个账号，{archive['other_owner']:,} 条的首位署名是其他账号。"
              f"上面的历年表采前者，细读另核 {detail_count} 条稿件页。"
@@ -1633,9 +1830,9 @@ def case_reading(basis, posts, comments=(), channels=()):
     breakout = basis["breakout"]
     career = basis.get("career", {})
     focal = (breakout.get("winner") or {}).get("url")
-    if not focal:
-        focal = next(iter(basis["measured_target_links"]), None)
     paired = list(dict.fromkeys([*basis["analysis_comparison_links"], *breakout.get("reading_links", [])]))
+    if not focal:
+        focal = next(iter(paired or basis["measured_target_links"]), None)
     target = set(basis["target_links"])
 
     comments_by_post = defaultdict(list)
@@ -1655,8 +1852,9 @@ def case_reading(basis, posts, comments=(), channels=()):
         if with_comments and (sample := comments_by_post.get(post.get("evidence_id"))):
             # The original excerpts are preserved so the writer can quote them verbatim.
             item["public_comment_sample"] = [
-                {"text": row["text"], "id": row["comment_id"]} for row in sample[:3]
-            ]
+                {"text": row["text"], "id": row["comment_id"],
+                 "url": public_comment_url(post.get("platform"), url, row["comment_id"])}
+                for row in sample[:3]]
         return item
 
     earliest = sorted((post for post in posts if post["url"] in target and post.get("published_at")),
@@ -1685,8 +1883,11 @@ def case_reading(basis, posts, comments=(), channels=()):
     for item in compare_originals:
         reading = originals.get(item["url"], {})
         if reading.get("segments"):
-            item["original_playback_text"] = {"kind": reading["kind"], "note": reading.get("basis"),
-                                              "by_minute": minute_text(reading["segments"])}
+            item["original_playback_text"] = {
+                "kind": reading["kind"], "note": reading.get("basis"),
+                "duration_seconds": reading.get("duration_seconds"),
+                "by_minute": minute_text(reading["segments"]),
+            }
     return {
         "growth": {"oldest_work_on_record": source(earliest[0]["url"]) if earliest else None,
                    "works_before_pivot": [source(post["url"]) for post in early[:2]],
@@ -1714,8 +1915,13 @@ def case_reading(basis, posts, comments=(), channels=()):
     }
 
 
-def case_summary(breakout, timeline, follower_history=None, *, platform=None, archive=None):
-    if breakout.get("metric") != "views":
+def case_summary(breakout, timeline, follower_history=None, *, platform=None, archive=None, first_work_pair=None):
+    has_view_cohort = breakout.get("metric") == "views" and breakout.get("cohort")
+    if first_work_pair and (platform == "B站" or not has_view_cohort):
+        works = "，".join(f"[{row['title']}]({row['url']}) **{row['views']:,}**"
+                          for row in first_work_pair["rows"])
+        return f"{first_work_pair.get('label', '同题原作')}在 {first_work_pair['snapshot']} 的累计{first_work_pair['metric']}为 {works}。"
+    if not has_view_cohort:
         return ""
     focal = breakout["cohort"][0]
     metric, kind = breakout["metric_label"], breakout["format_label"]
@@ -1804,7 +2010,8 @@ def case_overview(basis, intake, source_key):
         "platform": intake["platform"], "account_url": intake["account_url"],
         "name": profile.get("name"), "channels": case_channels(basis, intake, source_key),
         "distribution": distribution, "summary_line": case_summary(
-            breakout, timeline, intake.get("follower_history"), platform=intake["platform"], archive=basis.get("archive")
+            breakout, timeline, intake.get("follower_history"), platform=intake["platform"], archive=basis.get("archive"),
+            first_work_pair=basis.get("first_work_pair"),
         ),
         "follower_points": career.get("follower_points", []),
         "first_work_pair": basis.get("first_work_pair"),
@@ -1814,6 +2021,14 @@ def case_overview(basis, intake, source_key):
         "archive_complete": archive.get("complete"),
         "archive_snapshot": archive.get("snapshot"),
     }
+    if intake["platform"] == "B站":
+        readings = basis.get("original_readings", {})
+        original_minutes = {
+            url: sorted({int(segment["start"]) // 60 for segment in readings[url].get("segments", [])})
+            for url in basis.get("same_topic_reading", []) if url in readings
+        }
+        if original_minutes:
+            overview["original_minutes"] = original_minutes
     archive_top = archive.get("top", [])
     if archive_top:
         overview["archive_highlight"] = archive_top[0]
@@ -1863,9 +2078,63 @@ def case_overview(basis, intake, source_key):
     return overview
 
 
-def fill_account_resources(answer, external):
+def fill_account_resources(answer, external, profiles=(), *, attach_verified=False):
     resources = {row: account_resource_display(row) for row in external if row.startswith("- 已核账号资源 ")}
-    return "\n".join(resources.get(line, line) for line in answer.split("\n"))
+    resources.update({f"- 已核账号资源：{row}": f"- {row}" for row in profiles})
+    if attach_verified:
+        # The data owns these named source rows. Ignore model copies and place the verified rows below.
+        answer = re.sub(r"(?m)^[ \t]*- 已核账号资源 [^\n]*\n?", "", answer)
+    answer = "\n".join(resources.get(line, line) for line in answer.split("\n"))
+    if attach_verified:
+        parts = re.split(r"(?m)(^## [^\n]+\n)", answer)
+        for index in range(1, len(parts), 2):
+            heading = parts[index][3:].strip()
+            categories = [category for category, section in CASE_RESOURCES.items() if section == heading]
+            rows = [row for row in external if any(row.startswith(f"- **{category}来源**")
+                                                    for category in categories)]
+            missing = [row for row in rows if row not in parts[index + 1].splitlines()]
+            if missing:
+                parts[index + 1] = parts[index + 1].rstrip() + "\n\n" + "\n".join(missing) + "\n\n"
+        answer = "".join(parts)
+    return answer
+
+
+def fill_original_source_links(answer, basis, source_key):
+    """Pair a verified supplementary source with its unique original in the work analysis."""
+    supporting = basis.get("supporting_sources", {})
+    if not supporting:
+        return answer
+    originals = {source_key(url) for url in basis["target_links"]}
+    parts = re.split(r"(?m)(^## [^\n]+\n)", answer)
+    for index in range(1, len(parts), 2):
+        if parts[index].strip() != f"## {CASE_BREAKOUT}":
+            continue
+        lines = parts[index + 1].split("\n")
+        for position, line in enumerate(lines):
+            if line.lstrip().startswith(("#", "|", "!", "`")):
+                continue
+            links = [(match, link_destination(match)) for match in REPORT_LINK.finditer(line) if not match["image"]]
+            sources = [(match, url) for match, url in links if url in supporting]
+            if not sources:
+                continue
+            try:
+                cited = originals.intersection(source_key(url) for _, url in links)
+            except ValueError:
+                continue
+            pairs = []
+            for match, url in sources:
+                anchors = supporting[url]
+                if len(anchors) == 1 and anchors[0] != CASE_SCOPE and source_key(anchors[0]) in originals:
+                    pairs.append((match, anchors[0], source_key(anchors[0])))
+            paired = {key for _, _, key in pairs}
+            missing = [(match, url) for match, url, key in pairs if key not in cited]
+            if len(pairs) != len(sources) or not cited <= paired or len(missing) != 1:
+                continue
+            source, original = missing[0]
+            end = source.end()
+            lines[position] = line[:end] + f"（[对应原作]({original})）" + line[end:]
+        parts[index + 1] = "\n".join(lines)
+    return "".join(parts)
 
 
 def fill_case_assets(answer, basis, image_directories=()):
@@ -1944,7 +2213,7 @@ def fill_case_assets(answer, basis, image_directories=()):
     return "".join(sections)
 
 
-def user_report_issues(answer, basis, intake, record, source_key, *, question=None):
+def user_report_issues(answer, basis, intake, record, source_key, *, question=None, diagnostics=None):
     issues = []
     lines = [line.strip() for line in answer.splitlines()]
     sections = re.split(r"^## ([^\n]+)\n", answer, flags=re.M)
@@ -1974,7 +2243,8 @@ def user_report_issues(answer, basis, intake, record, source_key, *, question=No
         issues.append("开头缺少账号介绍与可用原作核对的发现")
     timeline = basis.get("post_timeline", {})
     summary_line = case_summary(breakout, timeline, intake.get("follower_history"),
-                                platform=intake["platform"], archive=basis.get("archive"))
+                                platform=intake["platform"], archive=basis.get("archive"),
+                                first_work_pair=basis.get("first_work_pair"))
     if summary_line and not dict(zip(headings, bodies)).get(CASE_OVERVIEW, "").lstrip().startswith(summary_line + "\n"):
         issues.append("摘要开头缺少已核代表作及前后比较")
     lead = timeline.get("lead")
@@ -2007,12 +2277,16 @@ def user_report_issues(answer, basis, intake, record, source_key, *, question=No
     comments = defaultdict(set)
     reply_links = set()
     post_keys = {post["evidence_id"]: source_key(post["url"]) for post in record["posts"]}
+    post_urls = {post["evidence_id"]: post["url"] for post in record["posts"]}
     for comment in record["comments"]:
         key = post_keys[comment["post_evidence_id"]]
         text = " ".join(comment["text"].split())
         comments[key, ""].add(text)
-        if intake["platform"] == "B站":
-            reply = "reply" + comment["comment_id"]
+        platform = intake["platform"]
+        original = post_urls[comment["post_evidence_id"]]
+        link = public_comment_url(platform, original, comment["comment_id"])
+        if link != original:
+            reply = urlsplit(link).fragment if platform == "B站" else link
             comments[key, reply].add(text)
             reply_links.add((key, reply))
 
@@ -2043,7 +2317,7 @@ def user_report_issues(answer, basis, intake, record, source_key, *, question=No
     catalog_followup = catalog.get("followup") or {}
     if catalog_followup:
         section_resource_urls[CASE_HISTORY].add(catalog_followup["url"])
-    if intake.get("route") == "bilibili_public" and intake["platform"] == "B站":
+    if intake.get("route") in {"bilibili_public", "bilibili_public_replay"} and intake["platform"] == "B站":
         # The collector records the exact public response for this UID, separately from the profile URL.
         snapshot = f"https://api.bilibili.com/x/relation/stat?vmid={intake['target']}"
         if any(profile.get("source_url") == snapshot and source_key(profile["url"]) == profile_key
@@ -2058,6 +2332,7 @@ def user_report_issues(answer, basis, intake, record, source_key, *, question=No
     official_sites = set()
     official_about = set()
     official_newsletters = set()
+    channel_about_key = (profile_key[0], re.sub(r"/(?:videos|shorts)$", "", profile_key[1]) + "/about")
     for category, heading in CASE_RESOURCES.items():
         section_lines = set(section_text.get(heading, "").splitlines())
         resources = [row for row in basis["external_rows"] if row.startswith(f"- **{category}来源**")]
@@ -2068,6 +2343,9 @@ def user_report_issues(answer, basis, intake, record, source_key, *, question=No
             for match in REPORT_LINK.finditer(row):
                 url = link_destination(match)
                 section_resource_urls[heading].add(url)
+                if (intake["platform"] == "YouTube" and heading == CASE_HISTORY
+                        and source_key(url) == channel_about_key):
+                    section_resource_urls[platform_heading].add(url)
                 if category == "其他渠道" and match["label"] in {"作者官网", "官网"}:
                     official_sites.add(url)
                 if (category == "其他渠道" and match["label"] in {"作者关于页", "作者官网", "官网"}
@@ -2173,7 +2451,18 @@ def user_report_issues(answer, basis, intake, record, source_key, *, question=No
     section = ""
     supporting = basis.get("supporting_sources", {})
     supporting_dates = basis.get("supporting_source_dates", {})
-    for line in lines:
+    requested_window = intake.get("requested_window")
+    requested_timezone = intake.get("requested_timezone", "Asia/Shanghai")
+    comparison_members = {source_key(url) for url in basis["analysis_comparison_links"]}
+    comparison_excluded = set()
+    if basis.get("scoped_format_pair"):
+        catalog_rows = basis["required_rows"].get(CASE_HISTORY, [])
+        if "**研究窗口内已核长视频**" in catalog_rows:
+            start = catalog_rows.index("**研究窗口内已核长视频**") + 1
+            catalog_links = {source_key(link_destination(match)) for row in catalog_rows[start:]
+                             for match in REPORT_LINK.finditer(row)}
+            comparison_excluded = (catalog_links & targets.keys()) - comparison_members
+    for line_number, line in enumerate(lines, 1):
         if line.startswith("## "):
             section = line[3:]
         reference_section = section
@@ -2184,9 +2473,17 @@ def user_report_issues(answer, basis, intake, record, source_key, *, question=No
                 reference_section = CASE_HISTORY
         links = list(REPORT_LINK.finditer(line))
         cited = {}
+        cited_positions = []
         pending_sources = set()
         prose = REPORT_LINK.sub(lambda m: m["label"], line)
         unlinked = REPORT_LINK.sub("", line)
+        if (intake["platform"] == "B站" and re.search(r"同一(?:个人|位观众|位网友|位用户)", prose)
+                and re.search(r"评论|留言|下面", prose) and "「" in prose):
+            issues.append("评论样本未采集可供比对的用户身份，不能把多条留言归到同一观众")
+        if (reference_section == CASE_RESOURCES["经营"]
+                and re.search(r"品牌合作的|主要收入来自|获得了.{0,16}(?:合作费|赞助费|广告费)", prose)
+                and not any(link_destination(match) in business_urls for match in links)):
+            issues.append("品牌合作或收入判断须贴着已核经营来源，车型露出和观众猜测只作为内容观察")
         if re.search(r"https?://|\]\[|\]\(", unlinked):
             issues.append("原作与补充来源须使用可核的行内 Markdown 链接")
         quote = re.fullmatch(r"-?\s*「(.+?)」\[(原评论|原作评论区)\].*", line)
@@ -2211,6 +2508,7 @@ def user_report_issues(answer, basis, intake, record, source_key, *, question=No
                 continue
             if key in targets:
                 cited[key] = targets[key]
+                cited_positions.append((match.start(), targets[key]))
                 originals.add(key)
                 if not section and key in target_keys and not line.startswith("#"):
                     early_originals.add(key)
@@ -2221,21 +2519,103 @@ def user_report_issues(answer, basis, intake, record, source_key, *, question=No
                 if {"t", "start", "p", "time_continue"} & parse_qs(parsed.query).keys():
                     if url not in moments or line not in basis["verified_moment_rows"] and line not in breakdowns:
                         issues.append("作品秒点或其观察与已核证据不符")
-                if parsed.fragment and (key, parsed.fragment) not in reply_links:
+                        if diagnostics is not None:
+                            diagnostics.append({
+                                "line": line_number, "section": section, "moment_url": url,
+                                "original_url": targets[key]["url"],
+                                "verified_moment_rows": [row for row in basis["verified_moment_rows"]
+                                                         if f"]({url})" in row],
+                            })
+                reply = url if "lc" in parse_qs(parsed.query, keep_blank_values=True) else parsed.fragment
+                if reply and (key, reply) not in reply_links:
                     issues.append("报告使用了无法归到原帖的评论链接或时间点")
                 if match["label"] in {"原评论", "原作评论区"}:
-                    excerpts = comments[key, parsed.fragment]
+                    excerpts = comments[key, reply]
                     excerpt = quote[1].rstrip("…").strip() if quote else ""
                     if not excerpt or not any(excerpt in text for text in excerpts):
                         issues.append("评论原话与所引原帖不一致")
             elif (line not in approved and key != profile_key and url not in section_resource_urls[section]
                   and url not in section_resource_urls[reference_section]):
                 pending_sources.add(url)
-        if any(not any(section == anchor if anchor == CASE_SCOPE else source_key(anchor) in cited
-                       for anchor in supporting.get(url, [])) for url in pending_sources):
+        rejected_sources = [url for url in sorted(pending_sources)
+                            if not any(section == anchor if anchor == CASE_SCOPE else source_key(anchor) in cited
+                                       for anchor in supporting.get(url, []))]
+        if rejected_sources:
             issues.append("正文引用了未经确认归属或与本题无关的作品及外部来源")
+            if diagnostics is not None:
+                diagnostic = {"line": line_number, "section": section, "sources": rejected_sources}
+                required_anchors = {url: supporting[url] for url in rejected_sources if url in supporting}
+                if required_anchors:
+                    diagnostic["required_source_anchors"] = required_anchors
+                diagnostics.append(diagnostic)
         if line in approved:
             continue
+        if requested_window and cited_positions and not quote:
+            # Mask links so title punctuation does not split the assertion or shift its offsets.
+            assertions = REPORT_LINK.sub(lambda match: " " * len(match[0]), line)
+            for sentence in re.finditer(r"[^。！？；]+", assertions):
+                if not re.match(r"\s*(?:[-*]\s+)?(?:\*\*)?(?:在)?(?:同一|本次(?:研究)?|该|这个|这一)?"
+                                r"(?:时间窗(?:口)?|研究窗(?:口)?|窗口|日期窗)(?:里|内)"
+                                r"(?:还|也)?(?:有|包含|包括|列出|收录|查到|核到)", sentence[0]):
+                    continue
+                outside = []
+                for position, post in cited_positions:
+                    if sentence.start() <= position < sentence.end():
+                        published = window_date(post.get("published_at"), requested_timezone)
+                        if published and not requested_window[0] <= published <= requested_window[1]:
+                            outside.append({"url": post["url"], "published_date": published})
+                if outside:
+                    issues.append(f"「{section}」把窗外作品写进了本次研究窗口。")
+                    if diagnostics is not None:
+                        diagnostics.append({"line": line_number, "section": section,
+                                            "requested_window": requested_window, "timezone": requested_timezone,
+                                            "outside_window_works": outside})
+        if len(cited) >= 2 and re.search(r"累计(?:播放|观看|浏览|互动|收藏|点赞)", prose):
+            inference = re.sub(r"(?:不能|不足以|无法|不宜|不应|不可|并不)[^。；！？]{0,12}"
+                               r"(?:证明|说明|表明|判断|意味着)", "", prose)
+            if re.search(r"(?:证明|说明|表明|意味着)[^。；！？]{0,40}"
+                         r"(?:开场|内容|选题|呈现|留存|观众)[^。；！？]{0,22}"
+                         r"(?:更有效|效果更好|更受欢迎|更喜欢|更愿意|更高)", inference):
+                date_pairs = {(observed_date(post.get("published_at")), observed_date(post.get("collected_at")))
+                              for post in cited.values()}
+                if len(date_pairs) != 1 or any(None in pair for pair in date_pairs):
+                    issues.append("不能用不同上线时长的累计公开指标证明开场、内容效果或观众偏好。")
+                    if diagnostics is not None:
+                        diagnostics.append({"line": line_number, "section": section,
+                                            "works": [post["url"] for post in cited.values()]})
+        if cited.keys() & comparison_excluded and cited.keys() & comparison_members:
+            for clause in re.split(r"[。！？；，]", prose):
+                if re.search(r"不|未|没有|别", clause):
+                    continue
+                if re.search(r"(?:纳入|列入|计入|放入)(?:本次|这组)?(?:同形式|同类)(?:的)?(?:比较|对照)"
+                             r"|(?:都|均)(?:是|属于)(?:本次)?(?:的)?(?:同形式|同类)(?:对照|样本|作品)", clause):
+                    issues.append(f"「{section}」把目录中的非对照作品纳入了已核同形式比较。")
+                    if diagnostics is not None:
+                        diagnostics.append({"line": line_number, "section": section,
+                                            "excluded_works": [p["url"] for key, p in cited.items()
+                                                               if key in comparison_excluded]})
+                    break
+        if not quote and not line.startswith("#"):
+            if issue := unsupported_media_claim(prose):
+                issues.append(issue)
+                if diagnostics is not None:
+                    diagnostics.append({"line": line_number, "section": section, "media_claim": prose,
+                                        "works": [p["url"] for p in cited.values()]})
+        if intake["platform"] == "B站":
+            channel_roles = r"主阵地|主渠道|分发口|次要渠道|首发平台"
+            channel_claim = re.sub(
+                rf"不做[「“](?:{channel_roles})[^」”]*[」”]的判断|"
+                rf"不判断(?:{channel_roles})(?:[和或]分发(?:关系|顺序))?(?=[，。；、！？]|$)", "", prose)
+            if (reference_section in {CASE_OVERVIEW, platform_heading, CASE_RESOURCES["经营"]}
+                    and re.search(channel_roles, channel_claim)
+                    and (reference_section == platform_heading
+                         or re.search(r"微博|微信公众号|微信|其他平台|其它平台|跨平台", channel_claim))
+                    and not any(link_destination(match) in section_resource_urls[platform_heading] - catalog_urls
+                                for match in links)):
+                issues.append("跨平台主次和分发关系须有已核渠道来源，原作简介的首发自述须归给作者")
+            if re.search(r"(?:收藏|投币|点赞).{0,32}(?:说明|证明|表明|意味着|——)"
+                         r".{0,16}(?:观众|读者|用户)(?:愿意|想要|想|为了)", prose):
+                issues.append("不能仅用互动计数推断观众动机，请分开陈述计数与可核留言")
         if not quote and not line.startswith("#") and re.search(r"\w", unlinked):
             narrative[section].update(cited)
             if section == breakout_heading and focal_key in cited:
@@ -2253,8 +2633,10 @@ def user_report_issues(answer, basis, intake, record, source_key, *, question=No
                 rf"(?:播放|浏览|观看)(?:量|数)?\s*{basis['target_works']}\s*条\s*均为\s*(?:「—」|“—”|—)",
                 "样本未取得该指标", prose,
             )
-        if VIEW_MENTION.search(prose) or REPORT_METRIC.search(prose):
+        if metric := VIEW_MENTION.search(prose) or REPORT_METRIC.search(prose):
             issues.append("正文含没有对应已核证据行的公开或经营指标")
+            if diagnostics is not None:
+                diagnostics.append({"line": line_number, "section": section, "metric": metric[0]})
         dates = set(re.findall(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)", prose))
         dates.update(f"{y}-{int(m):02}-{int(d):02}" for y, m, d in
                      re.findall(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", prose))
@@ -2273,11 +2655,18 @@ def user_report_issues(answer, basis, intake, record, source_key, *, question=No
                     allowed_dates.update(supporting_dates.get(url, ()))
             if not dates <= allowed_dates:
                 issues.append("作品旁的日期与实际发布或快照日期不符")
+                if diagnostics is not None:
+                    diagnostics.append({"line": line_number, "section": section, "work": post["url"],
+                                        "unverified_dates": sorted(dates - allowed_dates),
+                                        "verified_dates": sorted(allowed_dates - {""})})
 
     if not early_originals:
         issues.append("导语后须给出一条可直接观看的目标作品")
     if len(originals) < min(2, basis["target_works"]):
         issues.append("报告缺少已取得的目标作品原链")
+    if work := intake.get("verified_requested_work"):
+        if not any(section != CASE_SCOPE and source_key(work) in anchors for section, anchors in narrative.items()):
+            issues.append("正文缺少用户指定原作的讨论。请引用已核原链并回答与该作品有关的问题。")
     if focal_key and first_original != focal_key:
         issues.append("导语首条原作须与爆点代表作一致")
     if reading:
@@ -2331,6 +2720,24 @@ def user_report_issues(answer, basis, intake, record, source_key, *, question=No
     same_topic = {source_key(url) for url in basis.get("same_topic_reading", [])}
     if same_topic and not same_topic <= narrative[breakout_heading]:
         issues.append("已有正文或过程资料的同题原作须在爆点节分别解释")
+    for url in basis.get("same_topic_reading", []):
+        original = basis.get("original_readings", {}).get(url, {})
+        duration = original.get("duration_seconds")
+        segments = original.get("segments") or []
+        if not duration or not segments or duration < 300 or segments[-1]["end"] < duration * 0.8:
+            continue
+        minutes = {int(segment["start"]) // 60 for segment in segments}
+        cited_minutes = set()
+        for paragraph in published_breakout.split("\n\n"):
+            anchors = {source_key(link_destination(match)) for match in REPORT_LINK.finditer(paragraph)
+                       if not match["image"]}
+            work_anchors = anchors & targets.keys()
+            if work_anchors == {source_key(url)} and not paragraph.startswith(("|", "!", "- ")):
+                prose = REPORT_LINK.sub("", paragraph)
+                cited_minutes.update(int(m) for m in re.findall(r"第\s*(\d{1,2})\s*分钟", prose))
+        if not any(m in minutes and 60 * m < duration / 3 for m in cited_minutes) or not any(
+                m in minutes and 60 * m >= duration / 2 for m in cited_minutes):
+            issues.append(f"同题原作已取得前后段时间轴，爆点须分别在该原作段落用「第 N 分钟」标注可核的前段及后半段：{url}")
     comparison_sections = [*narrative_sections, *([breakout_heading] if case_sections else [])]
     if baseline and not any(baseline[0] in narrative[name] and narrative[name].intersection(baseline[1:])
                             for name in comparison_sections):

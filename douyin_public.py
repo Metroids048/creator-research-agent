@@ -11,6 +11,7 @@ from shutil import copy2, copytree
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from bilibili_browser import chromium_launch_options
 from bilibili_public import BEIJING, csv_write, date_at
 
 
@@ -35,7 +36,7 @@ async def public_dtk_pages(sec_id, destination):
     destination.mkdir(parents=True, exist_ok=True)
     try:
         async with async_playwright() as p:
-            browser = await p.chromium.launch(channel="chrome", headless=True)
+            browser = await p.chromium.launch(headless=True, **chromium_launch_options())
             try:
                 page = await browser.new_page()
                 await page.goto(DTK_DEMO, wait_until="domcontentloaded", timeout=30000)
@@ -822,12 +823,15 @@ async def collect(intake, output):
     if not re.fullmatch(r"MS4wLjAB[A-Za-z0-9_-]{20,100}", sec_id):
         raise ValueError("抖音公开采集需要包含 sec_uid 的完整用户主页。")
     homepage = f"{HOST}/user/{sec_id}"
+    window = [(now.date() - timedelta(days=29)).isoformat(), now.date().isoformat()]
+    if intake.get("requested_timezone") == "Asia/Shanghai" and intake.get("requested_window"):
+        window = intake["requested_window"]
     receipt = {"homepage": homepage, "input": intake, "collected_at": now.isoformat(), "requests": [],
                "pages": [], "window_complete": False, "coverage": "尚无可绑定作品",
-               "window_beijing": [(now.date() - timedelta(days=29)).isoformat(), now.date().isoformat()]}
+               "window_beijing": window}
     try:
         async with async_playwright() as p:
-            browser = await p.chromium.launch(channel="chrome", headless=True, args=["--mute-audio"])
+            browser = await p.chromium.launch(headless=True, args=["--mute-audio"], **chromium_launch_options())
             try:
                 page = await browser.new_page()
                 receipt["homepage_responses"] = {PROFILE: [], POSTS: []}

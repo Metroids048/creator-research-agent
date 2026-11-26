@@ -5,17 +5,19 @@ import hashlib
 import html
 import json
 import mimetypes
+from os.path import relpath
 import re
-from urllib.parse import unquote
+from urllib.parse import quote, unquote, urlsplit
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString
 from markdown_it import MarkdownIt
 
-from creator_workflow import CASE_BREAKOUT, CASE_HISTORY
+from creator_workflow import CASE_BREAKOUT, CASE_HISTORY, DIRECT_WORK
 
 H = html.escape
 MD = MarkdownIt("commonmark", {"html": True}).enable("table").enable("strikethrough")
 TABLE_WORK_LINK = re.compile(r"(?m)^(\|[ \t]*\[)([^\]\n]+)(\]\(https://[^\s)]+\)[ \t]*\|)")
+MINUTE_REFERENCE = re.compile(r"第\s*(\d{1,2})\s*分钟")
 
 CSS = """
 :root{color-scheme:light;--ink:#172821;--accent:#256348;--paper:#fafaf6;--line:#d9dfd6;--faint:#516458;--serif:Georgia,"Songti SC","Noto Serif CJK SC",serif}
@@ -69,6 +71,7 @@ CASE_CSS = """
 .channel-overview p.overview-note{margin:5px 0 0;color:var(--faint);font-size:.76rem;line-height:1.45}
 .channel-overview .overview-pair{display:grid;gap:4px;font-size:.86rem;font-variant-numeric:tabular-nums}
 .channel-overview .overview-pair>div{display:grid;grid-template-columns:minmax(0,1fr) minmax(65px,6em) minmax(54px,5em);align-items:baseline;gap:8px;padding:4px 7px}
+.channel-overview .overview-pair.views-only>div{grid-template-columns:minmax(0,1fr) minmax(65px,6em)}
 .channel-overview .overview-pair>div+div{background:white;border-radius:5px}
 .channel-overview .overview-pair span{text-align:right}
 .channel-overview .overview-pair a{overflow-wrap:anywhere;line-height:1.5}
@@ -158,14 +161,20 @@ def overview_markup(data):
     pair = data.get("first_work_pair")
     pair_markup = ""
     if pair:
+        comparison_label = pair.get("label", "同题原作")
+        comparison_note = ("用来对照同一题材" if comparison_label == "同题原作" else comparison_label)
+        show_saves = all(row.get("saves") is not None for row in pair["rows"])
+        pair_class = "overview-pair" if show_saves else "overview-pair views-only"
+        saves_heading = "<span>收藏</span>" if show_saves else ""
         rows = "".join(
             f'<div><a href="{H(row["url"])}">{H(row["title"])}</a>'
-            f'<span>{row["views"]:,}</span><span>{row["saves"]:,}</span></div>'
+            f'<span>{row["views"]:,}</span>'
+            + (f'<span>{row["saves"]:,}</span>' if show_saves else "") + "</div>"
             for row in pair["rows"]
         )
-        pair_markup = (f'<div class="overview-pair"><div><strong>作品</strong>'
-                       f'<span>累计{H(pair["metric"])}</span><span>收藏</span></div>{rows}</div>'
-                       f'<p class="overview-note">这组用来对照同一题材的做法和结果。{H(pair["snapshot"])} 同日取数。</p>')
+        pair_markup = (f'<div class="{pair_class}"><div><strong>作品</strong>'
+                       f'<span>累计{H(pair["metric"])}</span>{saves_heading}</div>{rows}</div>'
+                       f'<p class="overview-note">{H(comparison_note)}，{H(pair["snapshot"])} 同日取数。</p>')
     archive_lines = []
     recent_label = "近 90 天目录高播放作品" if data.get("archive_recent_start") else "榜内近作"
     for key, label in (("archive_highlight", "公开目录已见最高播放"),
@@ -351,6 +360,45 @@ def add_case_evidence(article, history, overview):
                                     '<p>按同一次快照的逐帖样本排列。点日期看原作。</p></section>').section)
 
 
+def add_original_minute_links(soup, article, original_minutes):
+    if not original_minutes:
+        return
+    heading = article.find("h2", string=CASE_BREAKOUT)
+    if heading is None:
+        return
+    for paragraph in heading.next_siblings:
+        if getattr(paragraph, "name", None) == "h2":
+            break
+        if getattr(paragraph, "name", None) != "p":
+            continue
+        works = set()
+        for link in paragraph.select("a[href]"):
+            parts = urlsplit(link["href"])
+            if parts.scheme == "https" and parts.netloc == "www.bilibili.com" and re.fullmatch(
+                DIRECT_WORK["B站"], parts.path.rstrip("/")
+            ):
+                works.add(f"https://www.bilibili.com{parts.path.rstrip('/')}/")
+        if len(works) != 1:
+            continue
+        url = works.pop()
+        minutes = set(original_minutes.get(url, ())) | set(original_minutes.get(url.rstrip("/"), ()))
+        for node in list(paragraph.children):
+            if not isinstance(node, NavigableString):
+                continue
+            start = 0
+            for match in MINUTE_REFERENCE.finditer(node):
+                minute = int(match[1])
+                if minute not in minutes:
+                    continue
+                node.insert_before(node[start:match.start()])
+                link = soup.new_tag("a", href=f"{url}?t={minute * 60}")
+                link.string = match[0]
+                node.insert_before(link)
+                start = match.end()
+            if start:
+                node.replace_with(node[start:])
+
+
 def render_markdown_article(file, key, *, approved_images=None, markdown=None, overview=None):
     parser = MD if approved_images is None else MarkdownIt("commonmark").enable("table").enable("strikethrough")
     source = file.read_text(encoding="utf-8") if markdown is None else markdown
@@ -432,6 +480,7 @@ def render_markdown_article(file, key, *, approved_images=None, markdown=None, o
         anchor = following if approved_images is not None and following and following.name == "p" else article.h1
         anchor.insert_after(toc)
     if overview:
+        add_original_minute_links(soup, article, overview.get("original_minutes", {}))
         if overview.get("channels"):
             identity = "".join(f'<li><a href="{H(row["url"])}">{H(row["label"])}</a></li>'
                                for row in overview["channels"])
@@ -474,7 +523,7 @@ def finish_article(article, key):
     return article
 
 
-def export_report(file, output):
+def export_report(file, output, *, word_output=None):
     from creator_workflow import breakout_section
 
     if file.name != "报告.md" or output.suffix.lower() != ".html":
@@ -495,6 +544,10 @@ def export_report(file, output):
     article = finish_article(render_markdown_article(
         file, "report", approved_images=receipt["image_files_sha256"], markdown=source, overview=overview
     ), "report")
+    if word_output is not None:
+        href = quote(relpath(word_output, start=output.parent))
+        download = parse(f'<p class="report-download"><a href="{href}" download>下载 Word 报告</a></p>').p
+        article.h1.insert_after(download)
     if overview:
         article["class"] = ["report", "case-report"]
     html_text = doc(article.h1.get_text(" ", strip=True), str(article), single=True, date_label="",
